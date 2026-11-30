@@ -6,7 +6,7 @@
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = id.x; let y = id.y; let t = id.z;
+    let x = id.x; let y = id.y; let t = id.z + P.pad3;  // pad3: first frame of this batch
     if (x >= P.w || y >= P.h || t >= P.t) { return; }
     let pix = (t * P.h + y) * P.w + x;
     var v: array<f32, 3>;

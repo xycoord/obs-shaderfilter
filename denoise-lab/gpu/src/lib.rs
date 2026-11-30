@@ -268,30 +268,23 @@ impl Gpu {
         Some((buf, ((ptr as usize - start) / 4) as u32))
     }
 
-    /// Storage buffer filled row by row from a (possibly strided) [T][H][W][3] view.
-    fn upload_frames(&self, v: &ArrayView4<f32>) -> wgpu::Buffer {
-        let (t, h, w, c) = v.dim();
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (t * h * w * c * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: true,
-        });
-        {
-            let mut map = buf.slice(..).get_mapped_range_mut().expect("map");
-            let row_bytes = w * c * 4;
-            let mut tmp: Vec<f32> = vec![];
-            for i in 0..t * h {
-                let src = v.slice(s![i / h, i % h, .., ..]);
-                let sl = match src.as_slice() {
-                    Some(sl) => sl,
-                    None => { tmp.clear(); tmp.extend(src.iter()); &tmp[..] }
-                };
-                map.slice(i * row_bytes..(i + 1) * row_bytes).copy_from_slice(bytemuck::cast_slice(sl));
-            }
+    /// Copy frames a..b of a (possibly strided) [T][H][W][3] view into `buf`, which holds the
+    /// whole view compactly. The copy reaches the GPU at the next submission.
+    fn write_frames(&self, buf: &wgpu::Buffer, v: &ArrayView4<f32>, a: usize, b: usize) {
+        let (_, h, w, c) = v.dim();
+        let row_bytes = w * c * 4;
+        let mut map = self.queue
+            .write_buffer_with(buf, (a * h * row_bytes) as u64, std::num::NonZeroU64::new(((b - a) * h * row_bytes) as u64).unwrap())
+            .expect("write_buffer_with");
+        let mut tmp: Vec<f32> = vec![];
+        for i in 0..(b - a) * h {
+            let src = v.slice(s![a + i / h, i % h, .., ..]);
+            let sl = match src.as_slice() {
+                Some(sl) => sl,
+                None => { tmp.clear(); tmp.extend(src.iter()); &tmp[..] }
+            };
+            map.slice(i * row_bytes..(i + 1) * row_bytes).copy_from_slice(bytemuck::cast_slice(sl));
         }
-        buf.unmap();
-        buf
     }
 }
 
@@ -378,7 +371,6 @@ pub fn run(
         ..Default::default()
     };
     let prof = std::env::var_os("GIGDENOISE_PROFILE").is_some();
-    let t_up = std::time::Instant::now();
     // Input: use the numpy memory in place if the driver allows, else copy it in.
     let in_import = match in_whole {
         Some(wh) => Some(wh.at(input.as_ptr() as usize)),
@@ -392,10 +384,9 @@ pub fn run(
         }
         None => {
             (base.in_off, base.in_st, base.in_sy, base.in_sx) = (0, hh * ww * 3, ww * 3, 3);
-            gpu.upload_frames(&input)
+            gpu.empty(t_len * h * w * 3)
         }
     };
-    if prof { PROFILE.with(|m| *m.borrow_mut().entry("host_upload".into()).or_insert(0.0) += t_up.elapsed().as_secs_f64()); }
     let b_ftab = gpu.storage(bytemuck::cast_slice(fwd_tab));
     let b_mat = gpu.storage(bytemuck::cast_slice(mat));
     let b_imat = gpu.storage(bytemuck::cast_slice(imat));
@@ -404,11 +395,29 @@ pub fn run(
     let b_lookup = gpu.storage(bytemuck::cast_slice(&lookup));
     let plane_words = t_len * 3 * h * w;
     let b_planes = gpu.empty(plane_words);
-    let mut enc = gpu.device.create_command_encoder(&Default::default());
 
-    // 1. forward transform (+ level-0 brightness)
-    let mut levels: Vec<(u32, u32, wgpu::Buffer)> = vec![(ww, hh, gpu.empty(t_len * h * w))];
-    gpu.dispatch(&mut enc, "forward", &base, &[&b_in, &b_ftab, &b_mat, &b_planes, &levels[0].2], groups(ww), groups(hh), t);
+    // 1. forward transform (+ level-0 brightness). A copied-in input goes up one frame at a time,
+    // each frame's transform submitted as soon as it is written, so the GPU works on one frame
+    // while the next is copied.
+    let levels0 = gpu.empty(t_len * h * w);
+    let per = if in_import.is_some() { t_len } else { 1 };
+    let mut t_up = 0.0;
+    for a in (0..t_len).step_by(per) {
+        let b = (a + per).min(t_len);
+        if in_import.is_none() {
+            let t0 = std::time::Instant::now();
+            gpu.write_frames(&b_in, &input, a, b);
+            t_up += t0.elapsed().as_secs_f64();
+        }
+        let mut e = gpu.device.create_command_encoder(&Default::default());
+        let mut p = base;
+        p.pad3 = a as u32;
+        gpu.dispatch(&mut e, "forward", &p, &[&b_in, &b_ftab, &b_mat, &b_planes, &levels0], groups(ww), groups(hh), (b - a) as u32);
+        gpu.queue.submit([e.finish()]);
+    }
+    if prof { PROFILE.with(|m| *m.borrow_mut().entry("host_upload".into()).or_insert(0.0) += t_up); }
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    let mut levels: Vec<(u32, u32, wgpu::Buffer)> = vec![(ww, hh, levels0)];
     // 2. pyramid
     while levels.len() < 5 && levels.last().unwrap().0 > 128 && levels.last().unwrap().1 > 72 {
         let (wc, hc) = (levels.last().unwrap().0, levels.last().unwrap().1);
