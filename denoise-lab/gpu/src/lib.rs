@@ -43,6 +43,7 @@ struct HostImport {
 pub struct Gpu {
     pub max_binding: u64,
     pub discrete_mem: u64,
+    search_wg: (u32, u32),
     host: Option<HostImport>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -127,6 +128,11 @@ impl Gpu {
         } else {
             None
         };
+        // Motion-search workgroup (blocks across, blocks down): 16x4 was 13-14 % faster than 8x8
+        // on an RTX 2070 SUPER; 8x8 was best on Intel Arc 130V. GIGDENOISE_SEARCH_WG="x,y" overrides.
+        let search_wg: (u32, u32) = std::env::var("GIGDENOISE_SEARCH_WG").ok()
+            .and_then(|v| { let (a, b) = v.split_once(',')?; Some((a.parse().ok()?, b.parse().ok()?)) })
+            .unwrap_or(if info.vendor == 0x10de { (16, 4) } else { (8, 8) });
         let mut pipes = std::collections::HashMap::new();
         for (name, src) in [
             ("forward", include_str!("wgsl/forward.wgsl")),
@@ -140,7 +146,11 @@ impl Gpu {
         ] {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}").into()),
+                source: wgpu::ShaderSource::Wgsl(if name == "search" {
+                    format!("{COMMON}\n{src}").replace("@workgroup_size(8, 8, 1)", &format!("@workgroup_size({}, {}, 1)", search_wg.0, search_wg.1)).into()
+                } else {
+                    format!("{COMMON}\n{src}").into()
+                }),
             });
             let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
@@ -152,7 +162,7 @@ impl Gpu {
             });
             pipes.insert(name, pipe);
         }
-        Ok(Gpu { max_binding, discrete_mem, host, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
+        Ok(Gpu { max_binding, discrete_mem, search_wg, host, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
     }
 
     fn storage(&self, bytes: &[u8]) -> wgpu::Buffer {
@@ -434,7 +444,7 @@ pub fn run(
             }
             None => (&dummy, &dummy),
         };
-        gpu.dispatch(&mut enc, "search", &p, &[lum, &b_pairs, cvx, cvy, &bvx, &bvy, &bsad], groups(nbxl), groups(nbyl), npairs);
+        gpu.dispatch(&mut enc, "search", &p, &[lum, &b_pairs, cvx, cvy, &bvx, &bvy, &bsad], nbxl.div_ceil(gpu.search_wg.0), nbyl.div_ceil(gpu.search_wg.1), npairs);
         if l == 0 {
             finest = Some((bvx, bvy, bsad));
         } else {
