@@ -12,8 +12,11 @@ megapixel-frame at 1080p. That is about 15 frames a second at 1080p, against abo
 version on the same laptop. The full round-by-round record, including what was tried and undone, is in
 `records/speed_log.md` under "GPU speed climb on an Intel Arc 130V laptop".
 
-None of the tuning has been measured on Apple or Nvidia hardware, so treat every choice below as a
-starting point to re-test rather than a result that carries over.
+It has since been tuned on an Nvidia RTX 2070 SUPER under Windows (section "GPU speed climb on an
+Nvidia RTX 2070 SUPER" in the same log): 0.0233 to 0.0122 seconds per megapixel-frame at 1080p, about
+40 frames a second and 3x the Rust CPU version there. Nothing has been measured on Apple hardware yet,
+and the batching changes from the Nvidia climb (see below) have not been re-measured on Intel, so
+treat every choice as a starting point to re-test rather than a result that carries over.
 
 ## How the denoiser is built
 
@@ -68,21 +71,25 @@ mode moved the numbers by several times.
 - **Spatial tiling changes the output slightly; frame windows don't.** Bigger tiles mean less repeated
   work at the overlaps, which is why the planner picks the split with the least total work. With
   more GPU memory, raising `mem_mb` should help.
-- **8×8 workgroups were fastest for the search on Intel.** Re-test on other GPUs: Apple and Nvidia
-  both run 32-wide.
+- **8×8 workgroups were fastest for the search on Intel; 16×4 on Nvidia.** Re-test on Apple
+  (`GIGDENOISE_WG_search`).
+- **On Intel, keep an eye on the batching.** Copying in and reading back one frame at a time adds a
+  submission per frame. That paid off well on the discrete card but hasn't been measured on the
+  laptop; `GIGDENOISE_BATCH_FRAMES=13` restores a single batch for reading back.
 
 ## What to try on each machine
 
-**Nvidia RTX 2070 (Windows).** This card has its own 8 GB of fast memory, so the arithmetic and memory
-advantages a GPU normally has should show here. The main new cost is that frames cross the PCIe bus:
-copying a 13-frame 1080p clip each way should take on the order of 25 ms, which matters at these
-speeds. Things worth trying:
-- Overlap copying with computing, so the next window uploads while the current one runs.
-- Raise `mem_mb` towards what the card can hold, to cut tile overlap.
-- Re-try the search ideas that lost on Intel: subgroup operations, workgroup-memory tiles, different
-  workgroup shapes.
-- wgpu may choose DirectX 12 or Vulkan on Windows; it's worth checking which is faster
-  (`gigdenoise_gpu.adapter()` shows which one it picked).
+**Nvidia RTX 2070 SUPER (Windows): done, see the speed log.** What was kept: `mem_mb` defaults to
+3/4 of a discrete card's own memory; the input is copied in one frame at a time and the output read
+back one frame at a time, each overlapped with GPU work; the averaging reads each vector once for all
+three planes; and on Nvidia the search uses 16x4 workgroups with the current frame's patch in
+workgroup memory. Dispatches now take thread counts, and `GIGDENOISE_WG_<stage>="x,y"`,
+`GIGDENOISE_SEARCH_TILE=0/1` and `GIGDENOISE_BATCH_FRAMES` override the choices for measuring. Still
+untried there: subgroup operations, caching reference tiles, and DirectX 12 (wgpu picks Vulkan).
+
+Windows setup notes: the build needs the Visual Studio C++ build tools and a python.org Python
+(an MSYS Python, such as Inkscape's on PATH, won't do). If git has no identity on a new machine, set
+it for this repository before committing.
 
 **M1 MacBook.** Like the Intel laptop, the M1 shares one memory between CPU and GPU, so the copies
 are pure overhead and the lessons from Intel mostly apply. wgpu runs on Metal there.

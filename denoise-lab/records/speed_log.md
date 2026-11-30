@@ -99,3 +99,41 @@ Vulkan device lost, both while the machine had only about 5 GB free and was swap
 copy path in the same conditions, and every 1080p run, were fine. The likely cause is the kernel
 moving or reclaiming the imported pages while the GPU uses them (they can't be locked in memory: the
 memlock limit here is 8 MB). Turn it on with `GIGDENOISE_IMPORT=1`.
+
+## GPU speed climb on an Nvidia RTX 2070 SUPER (8 GB, Windows 11, Vulkan, Core i5-13500)
+
+Same measure and quality guard as the Intel climb, with a fresh quality `base` made on this machine.
+Repeat runs of unchanged code differed by about 4 %, and other programs on the desktop (Reaper,
+browsers) shifted whole runs by up to 15 %, so close calls were measured interleaved in one process.
+Every kept change passed the quality guard (all scenes within 0.001 dB of base).
+
+| Round | Change | 1080p | 4K | Result |
+|---|---|---|---|---|
+| start | branch as handed over (wgpu picks Vulkan) | 0.0233 | 0.0267 | |
+| 1 | on a discrete GPU, `mem_mb` defaults to 3/4 of its own memory (6 GB here): 1 tile at 1080p (was 2), 2 at 4K (was 7) | 0.0215 | 0.0238 | kept (output changes only by the old tile seams) |
+| 2 | averaging, blurs and final mix in batches of output frames, each batch copied back while the GPU works on the next | 0.0180 | 0.0181 | kept, identical output |
+| 3 | averaging reads each reference's vector and SAD once for all three planes | 0.0166 | | kept (output within 1e-7); averaging 111 → 94 ms |
+| 4 | search workgroups 16x4 on Nvidia (8x8, 32x1, 32x2, 16x8, 4x8, 8x4, 16x2, 64x1, 32x4, 16x16 also tried) | 0.0152 | 0.0165 | kept, identical output |
+| 5 | frames copied in one at a time, each transformed while the next is copied | 0.0131 | 0.0147 | kept, identical output |
+| 6 | averaging and blur workgroup shapes 16x4, 32x2, 32x1, 16x8 | | | 8x8 stays (others within noise, 32x1 slower) |
+| 7 | search keeps the workgroup's patch of the current frame in workgroup memory (Nvidia only) | 0.0122 | 0.0133 | kept, identical output; lost on Intel in its round 4 |
+
+Rust CPU on the same machine: 0.036 at 1080p and 0.033 at 4K, so the GPU version is now 3x faster
+at 1080p (about 40 frames a second) and 2.4x at 4K (about 9).
+
+Notes:
+- The copies were the main new cost of a discrete card, as expected, but not mainly because of
+  PCIe: at 1080p the bus copy took about 40 ms of a 575 ms run, while copying out of the mapped
+  staging buffer into numpy (including first touch of the fresh output array) took about 65 ms and
+  writing the input about 35 ms. Rounds 2 and 5 hide both behind GPU work; the run is now GPU-bound
+  (stages sum to about 0.31 s of a 0.33 s run at 1080p).
+- Batching the end stages one frame at a time was best (two frames the same at 1080p, 10 % slower
+  at 4K; one batch of all frames 15-25 % slower). `GIGDENOISE_BATCH_FRAMES` sets it.
+- 6 GB is safe here with 1.7 GB held by other programs; a run that overflows the card's memory
+  doesn't fail on Windows but spills into system memory, so watch for that on smaller cards.
+- Rounds 2, 3 and 5 also apply to the Intel laptop and haven't been measured there. Rounds 4 and 7
+  are Nvidia-only, round 1 discrete-only.
+- Remaining time at 1080p (stages run one at a time): search 35 %, averaging 24 %, copies 27 %
+  (now overlapped), forward 5 %, blurs 5 %. Not tried yet: subgroup operations in the search,
+  caching reference tiles, and DirectX 12 (wgpu picks Vulkan, and the discrete-memory query is
+  Vulkan-only).
