@@ -394,13 +394,17 @@ def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb):
 
 
 def gpu_blend(frames, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-              energy_sigma=3.0, search_range=4, margin=96, mem_mb=2048):
+              energy_sigma=3.0, search_range=4, margin=96, mem_mb=None):
     """Round 5 on the GPU (wgpu compute shaders); same parameters as rust_blend.
 
     The clip is processed in overlapping pieces that fit in GPU memory: windows of frames (with
     tr frames of context each side) and, if needed, spatial tiles (with `margin` pixels of
-    context). _gpu_plan picks the split with the least extra work for a working set of mem_mb."""
+    context). _gpu_plan picks the split with the least extra work for a working set of mem_mb.
+    By default mem_mb is 3/4 of a discrete GPU's own memory, or 2048 for an integrated GPU
+    (which shares, and can push into swap, the system's memory)."""
     import gigdenoise_gpu
+    if mem_mb is None:
+        mem_mb = max(2048, int(0.75 * gigdenoise_gpu.discrete_memory() / 2 ** 20))
     frames = np.asarray(frames, np.float32)
     t_len, h, w, _ = frames.shape
     tiles_y, tiles_x, span = _gpu_plan(t_len, h, w, tr, margin, mem_mb, gigdenoise_gpu.max_binding() / 2 ** 20)

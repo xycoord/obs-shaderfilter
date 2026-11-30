@@ -42,6 +42,7 @@ struct HostImport {
 
 pub struct Gpu {
     pub max_binding: u64,
+    pub discrete_mem: u64,
     host: Option<HostImport>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -58,6 +59,19 @@ impl Gpu {
         }))
         .map_err(|e| format!("no GPU adapter: {e}"))?;
         let info = adapter.get_info();
+        // A discrete GPU's own memory (its largest device-local heap), so the planner can use
+        // more of it; 0 for integrated GPUs, which share system memory, and non-Vulkan backends.
+        let discrete_mem = if info.device_type == wgpu::DeviceType::DiscreteGpu {
+            unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }.map(|ha| {
+                let inst = ha.shared_instance().raw_instance();
+                let mp = unsafe { inst.get_physical_device_memory_properties(ha.raw_physical_device()) };
+                mp.memory_heaps[..mp.memory_heap_count as usize].iter()
+                    .filter(|h| h.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
+                    .map(|h| h.size).max().unwrap_or(0)
+            }).unwrap_or(0)
+        } else {
+            0
+        };
         let mut limits = wgpu::Limits::default();
         let al = adapter.limits();
         limits.max_storage_buffer_binding_size = al.max_storage_buffer_binding_size;
@@ -138,7 +152,7 @@ impl Gpu {
             });
             pipes.insert(name, pipe);
         }
-        Ok(Gpu { max_binding, host, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
+        Ok(Gpu { max_binding, discrete_mem, host, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
     }
 
     fn storage(&self, bytes: &[u8]) -> wgpu::Buffer {
@@ -196,6 +210,10 @@ impl Gpu {
 
     /// Map a copy of `buf` and hand its contents to `f` (no intermediate copy).
     fn read_with(&self, buf: &wgpu::Buffer, n_words: usize, f: impl FnOnce(&[f32])) {
+        let dbg = std::env::var_os("GIGDENOISE_DBG").is_some();
+        let t0 = std::time::Instant::now();
+        self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let t1 = std::time::Instant::now();
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: (n_words * 4) as u64,
@@ -208,8 +226,11 @@ impl Gpu {
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let t2 = std::time::Instant::now();
         let view = slice.get_mapped_range().expect("map");
         f(bytemuck::cast_slice::<u8, f32>(&view));
+        if dbg { eprintln!("read: gpu wait {:.1} ms, staging+copy+map {:.1} ms, to numpy {:.1} ms ({} MB)",
+            (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3, n_words * 4 >> 20); }
     }
 
     /// Wrap the memory holding `len` bytes at `ptr` as a GPU buffer, in place. Returns the buffer
@@ -553,6 +574,15 @@ fn max_binding() -> PyResult<u64> {
     })
 }
 
+/// Bytes of a discrete GPU's own memory; 0 for integrated GPUs or when it can't be read.
+#[pyfunction]
+fn discrete_memory() -> PyResult<u64> {
+    GPU.with(|g| match g.get_or_init(Gpu::new) {
+        Ok(gpu) => Ok(gpu.discrete_mem),
+        Err(e) => Err(pyo3::exceptions::PyRuntimeError::new_err(e.clone())),
+    })
+}
+
 /// Denoise `frames` ([T][H][W][3]) piece by piece into `out` (same shape). Each tile is
 /// (S, E, Y0, Y1, X0, X1, s, e, y0, y1, x0, x1): frames[S:E, Y0:Y1, X0:X1] are denoised together
 /// and the part out[s:e, y0:y1, x0:x1] is kept. Where the driver allows, frames and out are each
@@ -628,6 +658,7 @@ fn gigdenoise_gpu(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(denoise_tiles, m)?)?;
     m.add_function(wrap_pyfunction!(adapter, m)?)?;
     m.add_function(wrap_pyfunction!(max_binding, m)?)?;
+    m.add_function(wrap_pyfunction!(discrete_memory, m)?)?;
     m.add_function(wrap_pyfunction!(profile, m)?)?;
     Ok(())
 }
