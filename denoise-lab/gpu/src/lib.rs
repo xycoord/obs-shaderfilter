@@ -43,7 +43,7 @@ struct HostImport {
 pub struct Gpu {
     pub max_binding: u64,
     pub discrete_mem: u64,
-    search_wg: (u32, u32),
+    wg: std::collections::HashMap<&'static str, (u32, u32)>,
     host: Option<HostImport>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -128,12 +128,8 @@ impl Gpu {
         } else {
             None
         };
-        // Motion-search workgroup (blocks across, blocks down): 16x4 was 13-14 % faster than 8x8
-        // on an RTX 2070 SUPER; 8x8 was best on Intel Arc 130V. GIGDENOISE_SEARCH_WG="x,y" overrides.
-        let search_wg: (u32, u32) = std::env::var("GIGDENOISE_SEARCH_WG").ok()
-            .and_then(|v| { let (a, b) = v.split_once(',')?; Some((a.parse().ok()?, b.parse().ok()?)) })
-            .unwrap_or(if info.vendor == 0x10de { (16, 4) } else { (8, 8) });
         let mut pipes = std::collections::HashMap::new();
+        let mut wg = std::collections::HashMap::new();
         for (name, src) in [
             ("forward", include_str!("wgsl/forward.wgsl")),
             ("down", include_str!("wgsl/down.wgsl")),
@@ -144,13 +140,21 @@ impl Gpu {
             ("hp2", include_str!("wgsl/hp2.wgsl")),
             ("final", include_str!("wgsl/final.wgsl")),
         ] {
+            // Workgroup shape (threads across, down). The motion search's 16x4 was 13-14 % faster
+            // than 8x8 on an RTX 2070 SUPER; 8x8 was best on Intel Arc 130V.
+            // GIGDENOISE_WG_<stage>="x,y" overrides, for measuring.
+            let nv = info.vendor == 0x10de;
+            let shape: (u32, u32) = std::env::var(format!("GIGDENOISE_WG_{name}")).ok()
+                .and_then(|v| { let (a, b) = v.split_once(',')?; Some((a.parse().ok()?, b.parse().ok()?)) })
+                .unwrap_or(match name {
+                    "search" if nv => (16, 4),
+                    _ => (8, 8),
+                });
+            wg.insert(name, shape);
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(if name == "search" {
-                    format!("{COMMON}\n{src}").replace("@workgroup_size(8, 8, 1)", &format!("@workgroup_size({}, {}, 1)", search_wg.0, search_wg.1)).into()
-                } else {
-                    format!("{COMMON}\n{src}").into()
-                }),
+                source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}")
+                    .replace("@workgroup_size(8, 8, 1)", &format!("@workgroup_size({}, {}, 1)", shape.0, shape.1)).into()),
             });
             let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
@@ -162,7 +166,7 @@ impl Gpu {
             });
             pipes.insert(name, pipe);
         }
-        Ok(Gpu { max_binding, discrete_mem, search_wg, host, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
+        Ok(Gpu { max_binding, discrete_mem, wg, host, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
     }
 
     fn storage(&self, bytes: &[u8]) -> wgpu::Buffer {
@@ -182,7 +186,10 @@ impl Gpu {
         })
     }
 
-    fn dispatch(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &Params, bufs: &[&wgpu::Buffer], gx: u32, gy: u32, gz: u32) {
+    /// Run stage `name` over nx x ny x gz threads.
+    fn dispatch(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &Params, bufs: &[&wgpu::Buffer], nx: u32, ny: u32, gz: u32) {
+        let (wx, wy) = self.wg[name];
+        let (gx, gy) = (nx.div_ceil(wx), ny.div_ceil(wy));
         let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::bytes_of(p),
@@ -312,10 +319,6 @@ fn gauss_kernel(sigma: f32) -> Vec<f32> {
     k
 }
 
-fn groups(n: u32) -> u32 {
-    (n + 7) / 8
-}
-
 #[allow(clippy::too_many_arguments)]
 /// A whole numpy array imported once and shared by all the tiles cut from it: the buffer, the
 /// word offset of the array's first element in it, and that element's address.
@@ -412,7 +415,7 @@ pub fn run(
         let mut e = gpu.device.create_command_encoder(&Default::default());
         let mut p = base;
         p.pad3 = a as u32;
-        gpu.dispatch(&mut e, "forward", &p, &[&b_in, &b_ftab, &b_mat, &b_planes, &levels0], groups(ww), groups(hh), (b - a) as u32);
+        gpu.dispatch(&mut e, "forward", &p, &[&b_in, &b_ftab, &b_mat, &b_planes, &levels0], ww, hh, (b - a) as u32);
         gpu.queue.submit([e.finish()]);
     }
     if prof { PROFILE.with(|m| *m.borrow_mut().entry("host_upload".into()).or_insert(0.0) += t_up); }
@@ -425,7 +428,7 @@ pub fn run(
         let buf = gpu.empty((wl * hl) as usize * t_len);
         let mut p = base;
         p.wl = wl; p.hl = hl; p.wc = wc; p.hc = hc;
-        gpu.dispatch(&mut enc, "down", &p, &[&levels.last().unwrap().2, &buf], groups(wl), groups(hl), t);
+        gpu.dispatch(&mut enc, "down", &p, &[&levels.last().unwrap().2, &buf], wl, hl, t);
         levels.push((wl, hl, buf));
     }
     // 3. motion search, coarsest to finest
@@ -437,7 +440,7 @@ pub fn run(
         {
             let mut p = base;
             p.wl = wl; p.hl = hl;
-            gpu.dispatch(&mut enc, "pack", &p, &[lum32, lum], groups((wl + 3) / 4), groups(hl), t);
+            gpu.dispatch(&mut enc, "pack", &p, &[lum32, lum], (wl + 3) / 4, hl, t);
         }
         let (bsl, offl) = if l == 0 { (16u32, 8u32) } else { (8, 0) };
         let (nbxl, nbyl) = if l == 0 { (nbx, nby) } else { ((wl + 7) / 8, (hl + 7) / 8) };
@@ -453,7 +456,7 @@ pub fn run(
             }
             None => (&dummy, &dummy),
         };
-        gpu.dispatch(&mut enc, "search", &p, &[lum, &b_pairs, cvx, cvy, &bvx, &bvy, &bsad], nbxl.div_ceil(gpu.search_wg.0), nbyl.div_ceil(gpu.search_wg.1), npairs);
+        gpu.dispatch(&mut enc, "search", &p, &[lum, &b_pairs, cvx, cvy, &bvx, &bvy, &bsad], nbxl, nbyl, npairs);
         if l == 0 {
             finest = Some((bvx, bvy, bsad));
         } else {
@@ -527,22 +530,22 @@ pub fn run(
         let mut p = base;
         p.pad3 = tf;
         // 4. averaging
-        gpu.dispatch(&mut e, "degrain", &p, &[&b_planes, &b_lookup, &fvx, &fvy, &fsad, &b_strong, &b_light], groups(ww), groups(hh), nf);
+        gpu.dispatch(&mut e, "degrain", &p, &[&b_planes, &b_lookup, &fvx, &fvy, &fsad, &b_strong, &b_light], ww, hh, nf);
         // 5. texture energy of the light brightness plane
         let blur = |e: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, stride: u32, kern: &wgpu::Buffer, r: usize, axis: u32, dst: &wgpu::Buffer| {
             let mut q = p;
             q.radius = r as u32; q.axis = axis; q.pad1 = stride; q.pad2 = 0;
-            gpu.dispatch(e, "blur", &q, &[src, kern, dst], groups(ww), groups(hh), nf);
+            gpu.dispatch(e, "blur", &q, &[src, kern, dst], ww, hh, nf);
         };
         blur(&mut e, &b_light, 3, &bk1, k1.len() / 2, 0, &ta);
         blur(&mut e, &ta, 1, &bk1, k1.len() / 2, 1, &tb);
-        gpu.dispatch(&mut e, "hp2", &p, &[&b_light, &tb, &ta], groups(ww), groups(hh), nf);
+        gpu.dispatch(&mut e, "hp2", &p, &[&b_light, &tb, &ta], ww, hh, nf);
         blur(&mut e, &ta, 1, &bk2, k2.len() / 2, 0, &tb);
         blur(&mut e, &tb, 1, &bk2, k2.len() / 2, 1, &energy);
         // 6. mix and inverse, for output frames a..b
         let mut q = base;
         q.pad3 = a as u32;
-        gpu.dispatch(&mut e, "final", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab, &b_out], groups(ow as u32), groups(oh as u32), nf);
+        gpu.dispatch(&mut e, "final", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab, &b_out], ow as u32, oh as u32, nf);
         let staging = out_import.is_none().then(|| {
             let bytes = ((b - a) * frame_words * 4) as u64;
             let st = gpu.device.create_buffer(&wgpu::BufferDescriptor {
