@@ -151,10 +151,16 @@ impl Gpu {
                     _ => (8, 8),
                 });
             wg.insert(name, shape);
+            // The search's current-frame patch in workgroup memory (see search.wgsl): Nvidia only
+            // by default. GIGDENOISE_SEARCH_TILE=0/1 overrides.
+            let cur_tile = std::env::var("GIGDENOISE_SEARCH_TILE").map(|v| v == "1").unwrap_or(nv);
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
                 source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}")
-                    .replace("@workgroup_size(8, 8, 1)", &format!("@workgroup_size({}, {}, 1)", shape.0, shape.1)).into()),
+                    .replace("@workgroup_size(8, 8, 1)", &format!("@workgroup_size({}, {}, 1)", shape.0, shape.1))
+                    .replace("const WX: u32 = 8u;", &format!("const WX: u32 = {}u;", shape.0))
+                    .replace("const WY: u32 = 8u;", &format!("const WY: u32 = {}u;", shape.1))
+                    .replace("const CUR_TILE: bool = false;", &format!("const CUR_TILE: bool = {cur_tile};")).into()),
             });
             let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
