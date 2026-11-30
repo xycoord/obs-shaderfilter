@@ -34,7 +34,8 @@ your machine first, because it will be different.
 ## Building and measuring
 
 Follow `LAPTOP.md` to set up Python and build both crates, but check out `claude/gpu-speed-lnl`
-instead of the branch it names. After any change to Rust or WGSL, rebuild with
+instead of the branch it names. On macOS, Homebrew's `rustup` works (`brew install rustup`, then
+`rustup default stable`), and the system Python is too old, so use a Homebrew 3.11 or newer. After any change to Rust or WGSL, rebuild with
 `cd gpu && maturin develop --release`.
 
 All commands run from `denoise-lab/`:
@@ -84,7 +85,10 @@ speeds. Things worth trying:
 - wgpu may choose DirectX 12 or Vulkan on Windows; it's worth checking which is faster
   (`gigdenoise_gpu.adapter()` shows which one it picked).
 
-**M1 MacBook.** Like the Intel laptop, the M1 shares one memory between CPU and GPU, so the copies
+**M1 MacBook.** Done on an M1 Pro: see "GPU speed climb on an M1 Pro MacBook" in
+`records/speed_log.md`. Metal zero-copy and a bigger working set are now on by default there, giving
+0.028 s/MP at 1080p and 0.032 at 4K. The notes below are the original plan.
+Like the Intel laptop, the M1 shares one memory between CPU and GPU, so the copies
 are pure overhead and the lessons from Intel mostly apply. wgpu runs on Metal there.
 - The zero-copy option described below is Vulkan-only, so on the Mac the code silently uses the
   copying path. Metal has its own way to use program memory in place (`newBufferWithBytesNoCopy`),

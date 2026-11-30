@@ -99,3 +99,31 @@ Vulkan device lost, both while the machine had only about 5 GB free and was swap
 copy path in the same conditions, and every 1080p run, were fine. The likely cause is the kernel
 moving or reclaiming the imported pages while the GPU uses them (they can't be locked in memory: the
 memlock limit here is 8 MB). Turn it on with `GIGDENOISE_IMPORT=1`.
+
+## GPU speed climb on an M1 Pro MacBook (16 GB, Metal, plugged in, Low Power Mode off)
+
+Seconds per megapixel-frame from `gpu_climb/climb.py` (median of 5 runs at 1080p, 3 at 4K). Quality
+guard baseline made on this machine; every kept change passes it.
+
+| round | change | 1080p | 4K | result |
+|---|---|---|---|---|
+| 0 | branch as handed over (two runs) | 0.0374-0.0382 | 0.0525-0.0603 | |
+| 1 | zero copy on Metal: numpy arrays wrapped with `newBufferWithBytesNoCopy` | 0.0326 | 0.0386 | kept, on by default on Metal |
+| 2 | working set a quarter of system memory on Metal (4 GB here) instead of 2 GB | 0.0283 | 0.0297 | kept |
+| 3 | search workgroup shapes 16x4, 32x1, 32x2, 4x8, 8x4, 16x8 | | | 8x8 stays (16x4 about 2 % faster at 1080p, too small to keep a per-platform shape) |
+
+Final `bench_laptop.py`: GPU 0.028 (17 frames/s) at 1080p and 0.032 (3.8 frames/s) at 4K, against
+Rust CPU 0.046 and 0.064 on the same Mac. The machine warms up over long runs, which moves 4K
+timings by up to 20 % between runs of the same build, so compare changes by alternating builds.
+
+Round 1. Same idea as Intel round 16, through Metal instead of Vulkan: the pages holding each array
+become a shared-storage MTLBuffer, so no frames are copied in or out. Output bit-identical. Unlike the
+Vulkan version it showed no faults: 25 4K runs in a row, alternating contiguous and strided input,
+all finished with identical output. Turn it off with `GIGDENOISE_IMPORT=0`.
+
+Round 2. With 4 GB the 1080p clip needs no spatial tiles and 4K needs three column tiles instead of
+seven. 8 GB was a further 5 % faster at 4K (two tiles) and the same at 1080p, but is half this
+machine's memory. Tiling changes the output slightly; the quality guard moved by at most 0.001 dB.
+`GIGDENOISE_MEM_MB` overrides the budget.
+
+Remaining time at 4K: search 62 %, averaging 20 %, blurs 10 %, copies none.
