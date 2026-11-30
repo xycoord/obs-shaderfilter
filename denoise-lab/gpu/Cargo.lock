@@ -194,6 +194,7 @@ dependencies = [
  "ash",
  "bytemuck",
  "numpy",
+ "objc2-metal",
  "pollster",
  "pyo3",
  "wgpu",

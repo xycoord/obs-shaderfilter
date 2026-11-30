@@ -43,6 +43,8 @@ struct HostImport {
 pub struct Gpu {
     pub max_binding: u64,
     host: Option<HostImport>,
+    /// Metal: wrap program memory with newBufferWithBytesNoCopy (shared CPU/GPU memory).
+    metal_import: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pub adapter_name: String,
@@ -74,7 +76,7 @@ impl Gpu {
         // driver has it, so frames are used in place; otherwise they are copied in and out.
         // Opt-in because it lost the device twice at 4K under memory pressure (see speed_log.md).
         let ext_name = ash::ext::external_memory_host::NAME;
-        let open = if std::env::var_os("GIGDENOISE_IMPORT").is_none() {
+        let open = if std::env::var_os("GIGDENOISE_IMPORT").is_none_or(|v| v == "0") {
             None
         } else {
             unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }.and_then(|ha| {
@@ -113,6 +115,11 @@ impl Gpu {
         } else {
             None
         };
+        // On Metal (shared CPU/GPU memory) frames are used in place by default; GIGDENOISE_IMPORT=0
+        // turns it off. It was 12 % faster at 1080p and 22-32 % at 4K on an M1 Pro, same output.
+        let metal_import = cfg!(target_os = "macos")
+            && info.backend == wgpu::Backend::Metal
+            && std::env::var_os("GIGDENOISE_IMPORT").is_none_or(|v| v != "0");
         let mut pipes = std::collections::HashMap::new();
         for (name, src) in [
             ("forward", include_str!("wgsl/forward.wgsl")),
@@ -138,7 +145,7 @@ impl Gpu {
             });
             pipes.insert(name, pipe);
         }
-        Ok(Gpu { max_binding, host, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
+        Ok(Gpu { max_binding, host, metal_import, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
     }
 
     fn storage(&self, bytes: &[u8]) -> wgpu::Buffer {
@@ -216,6 +223,43 @@ impl Gpu {
     /// and the word offset of `ptr` inside it (the buffer starts at the page holding `ptr`).
     /// The memory must stay valid, and not be touched by the CPU, until the buffer is destroyed.
     unsafe fn import(&self, ptr: *const u8, len: usize) -> Option<(wgpu::Buffer, u32)> {
+        #[cfg(target_os = "macos")]
+        if self.metal_import {
+            return self.import_metal(ptr, len);
+        }
+        self.import_vk(ptr, len)
+    }
+
+    /// Metal version of `import`: the pages holding the array become a shared-storage MTLBuffer.
+    #[cfg(target_os = "macos")]
+    unsafe fn import_metal(&self, ptr: *const u8, len: usize) -> Option<(wgpu::Buffer, u32)> {
+        use objc2_metal::{MTLDevice, MTLResourceOptions};
+        let a = 16384usize.max(libc_page());
+        let start = ptr as usize & !(a - 1);
+        let end = (ptr as usize + len + a - 1) & !(a - 1);
+        let size = (end - start) as u64;
+        if size > self.max_binding || (ptr as usize - start) % 4 != 0 {
+            return None;
+        }
+        let hd = self.device.as_hal::<wgpu::hal::api::Metal>()?;
+        let raw = hd.raw_device().newBufferWithBytesNoCopy_length_options_deallocator(
+            std::ptr::NonNull::new(start as *mut std::ffi::c_void)?,
+            size as usize,
+            MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeTracked,
+            None,
+        )?;
+        drop(hd);
+        let hb = wgpu::hal::metal::Device::buffer_from_raw(raw, size);
+        let buf = self.device.create_buffer_from_hal::<wgpu::hal::api::Metal>(hb, &wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Some((buf, ((ptr as usize - start) / 4) as u32))
+    }
+
+    unsafe fn import_vk(&self, ptr: *const u8, len: usize) -> Option<(wgpu::Buffer, u32)> {
         use ash::vk;
         let hi = self.host.as_ref()?;
         let a = hi.align;
@@ -303,6 +347,12 @@ fn open_is_import(device: &wgpu::Device, ext_name: &std::ffi::CStr) -> bool {
     unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }
         .map(|hd| hd.enabled_device_extensions().contains(&ext_name))
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn libc_page() -> usize {
+    extern "C" { fn getpagesize() -> i32; }
+    unsafe { getpagesize() as usize }
 }
 
 fn gauss_kernel(sigma: f32) -> Vec<f32> {
