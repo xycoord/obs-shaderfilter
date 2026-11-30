@@ -27,7 +27,7 @@ fn win(i: i32) -> f32 {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = i32(id.x); let y = i32(id.y); let t = id.z;
+    let x = i32(id.x); let y = i32(id.y); let t = id.z + P.pad3;  // pad3: first frame of this batch
     if (id.x >= P.w || id.y >= P.h || t >= P.t) { return; }
     let nk = 2u * P.tr;
     var acc_s = array<f32, 3>(0.0, 0.0, 0.0);

@@ -208,31 +208,6 @@ impl Gpu {
         }
     }
 
-    /// Map a copy of `buf` and hand its contents to `f` (no intermediate copy).
-    fn read_with(&self, buf: &wgpu::Buffer, n_words: usize, f: impl FnOnce(&[f32])) {
-        let dbg = std::env::var_os("GIGDENOISE_DBG").is_some();
-        let t0 = std::time::Instant::now();
-        self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let t1 = std::time::Instant::now();
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (n_words * 4) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(buf, 0, &staging, 0, (n_words * 4) as u64);
-        self.queue.submit([enc.finish()]);
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let t2 = std::time::Instant::now();
-        let view = slice.get_mapped_range().expect("map");
-        f(bytemuck::cast_slice::<u8, f32>(&view));
-        if dbg { eprintln!("read: gpu wait {:.1} ms, staging+copy+map {:.1} ms, to numpy {:.1} ms ({} MB)",
-            (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3, n_words * 4 >> 20); }
-    }
-
     /// Wrap the memory holding `len` bytes at `ptr` as a GPU buffer, in place. Returns the buffer
     /// and the word offset of `ptr` inside it (the buffer starts at the page holding `ptr`).
     /// The memory must stay valid, and not be touched by the CPU, until the buffer is destroyed.
@@ -467,28 +442,6 @@ pub fn run(
         }
     }
     let (fvx, fvy, fsad) = finest.unwrap();
-    // 4. averaging
-    let b_strong = gpu.empty(plane_words);
-    let b_light = gpu.empty(plane_words);
-    gpu.dispatch(&mut enc, "degrain", &base, &[&b_planes, &b_lookup, &fvx, &fvy, &fsad, &b_strong, &b_light], groups(ww), groups(hh), t);
-    // 5. texture energy of the light brightness plane
-    let k1 = gauss_kernel(hp_sigma);
-    let k2 = gauss_kernel(energy_sigma);
-    let (bk1, bk2) = (gpu.storage(bytemuck::cast_slice(&k1)), gpu.storage(bytemuck::cast_slice(&k2)));
-    let one = t_len * h * w;
-    let (ta, tb) = (gpu.empty(one), gpu.empty(one));
-    let blur = |enc: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, stride: u32, kern: &wgpu::Buffer, r: usize, axis: u32, dst: &wgpu::Buffer| {
-        let mut p = base;
-        p.radius = r as u32; p.axis = axis; p.pad1 = stride; p.pad2 = 0;
-        gpu.dispatch(enc, "blur", &p, &[src, kern, dst], groups(ww), groups(hh), t);
-    };
-    blur(&mut enc, &b_light, 3, &bk1, k1.len() / 2, 0, &ta);
-    blur(&mut enc, &ta, 1, &bk1, k1.len() / 2, 1, &tb);
-    gpu.dispatch(&mut enc, "hp2", &base, &[&b_light, &tb, &ta], groups(ww), groups(hh), t);
-    blur(&mut enc, &ta, 1, &bk2, k2.len() / 2, 0, &tb);
-    let energy = gpu.empty(one);
-    blur(&mut enc, &tb, 1, &bk2, k2.len() / 2, 1, &energy);
-    // 6. mix and inverse
     // Output: the crop is written straight into `out`'s memory if the driver allows, else into a
     // compact buffer that is copied out.
     let (ot, oh, ow, _) = out.dim();
@@ -509,17 +462,33 @@ pub fn run(
             gpu.empty(ot * oh * ow * 3)
         }
     };
-    base.pad1 = 0;
-    gpu.dispatch(&mut enc, "final", &base, &[&b_strong, &b_light, &energy, &b_imat, &b_itab, &b_out], groups(ow as u32), groups(oh as u32), ot as u32);
-    gpu.queue.submit([enc.finish()]);
-    let t_rd = std::time::Instant::now();
-    if out_import.is_some() {
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    } else {
-        gpu.read_with(&b_out, ot * oh * ow * 3, |res| {
-            for ti in 0..ot {
+    let b_strong = gpu.empty(plane_words);
+    let b_light = gpu.empty(plane_words);
+    let k1 = gauss_kernel(hp_sigma);
+    let k2 = gauss_kernel(energy_sigma);
+    let (bk1, bk2) = (gpu.storage(bytemuck::cast_slice(&k1)), gpu.storage(bytemuck::cast_slice(&k2)));
+    let one = t_len * h * w;
+    let (ta, tb, energy) = (gpu.empty(one), gpu.empty(one), gpu.empty(one));
+    // 4-6 run on the output frames in batches: while the GPU works on one batch, the previous
+    // one is copied back into `out`, so the copying hides behind the computing.
+    // One frame a batch was best on an RTX 2070 SUPER (two about the same at 1080p, 10 % slower at
+    // 4K; one batch of all frames 15-25 % slower). GIGDENOISE_BATCH_FRAMES overrides it, for measuring.
+    let per = std::env::var("GIGDENOISE_BATCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize).clamp(1, ot);
+    let frame_words = oh * ow * 3;
+    let mut pending: Option<(wgpu::Buffer, usize, usize, wgpu::SubmissionIndex)> = None;
+    let mut t_rd = 0.0;
+    let mut drain = |(staging, a, b, idx): (wgpu::Buffer, usize, usize, wgpu::SubmissionIndex), out: &mut ArrayViewMut4<f32>| {
+        let t0 = std::time::Instant::now();
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).unwrap();
+        {
+            let view = slice.get_mapped_range().expect("map");
+            let res = bytemuck::cast_slice::<u8, f32>(&view);
+            for ti in a..b {
                 for y in 0..oh {
-                    let src = &res[(ti * oh + y) * ow * 3..(ti * oh + y + 1) * ow * 3];
+                    let r0 = ((ti - a) * oh + y) * ow * 3;
+                    let src = &res[r0..r0 + ow * 3];
                     let mut dst = out.slice_mut(s![ti, y, .., ..]);
                     match dst.as_slice_mut() {
                         Some(d) => d.copy_from_slice(src),
@@ -527,7 +496,49 @@ pub fn run(
                     }
                 }
             }
+        }
+        staging.destroy();
+        t_rd += t0.elapsed().as_secs_f64();
+    };
+    let mut enc = Some(enc);
+    for a in (0..ot).step_by(per) {
+        let b = (a + per).min(ot);
+        let (tf, nf) = ((crop.0 + a) as u32, (b - a) as u32);
+        let mut e = enc.take().unwrap_or_else(|| gpu.device.create_command_encoder(&Default::default()));
+        let mut p = base;
+        p.pad3 = tf;
+        // 4. averaging
+        gpu.dispatch(&mut e, "degrain", &p, &[&b_planes, &b_lookup, &fvx, &fvy, &fsad, &b_strong, &b_light], groups(ww), groups(hh), nf);
+        // 5. texture energy of the light brightness plane
+        let blur = |e: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, stride: u32, kern: &wgpu::Buffer, r: usize, axis: u32, dst: &wgpu::Buffer| {
+            let mut q = p;
+            q.radius = r as u32; q.axis = axis; q.pad1 = stride; q.pad2 = 0;
+            gpu.dispatch(e, "blur", &q, &[src, kern, dst], groups(ww), groups(hh), nf);
+        };
+        blur(&mut e, &b_light, 3, &bk1, k1.len() / 2, 0, &ta);
+        blur(&mut e, &ta, 1, &bk1, k1.len() / 2, 1, &tb);
+        gpu.dispatch(&mut e, "hp2", &p, &[&b_light, &tb, &ta], groups(ww), groups(hh), nf);
+        blur(&mut e, &ta, 1, &bk2, k2.len() / 2, 0, &tb);
+        blur(&mut e, &tb, 1, &bk2, k2.len() / 2, 1, &energy);
+        // 6. mix and inverse, for output frames a..b
+        let mut q = base;
+        q.pad3 = a as u32;
+        gpu.dispatch(&mut e, "final", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab, &b_out], groups(ow as u32), groups(oh as u32), nf);
+        let staging = out_import.is_none().then(|| {
+            let bytes = ((b - a) * frame_words * 4) as u64;
+            let st = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None, size: bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            });
+            e.copy_buffer_to_buffer(&b_out, (a * frame_words * 4) as u64, &st, 0, bytes);
+            st
         });
+        let idx = gpu.queue.submit([e.finish()]);
+        if let Some(prev) = pending.take() { drain(prev, out); }
+        pending = staging.map(|st| (st, a, b, idx));
+    }
+    if let Some(prev) = pending.take() { drain(prev, out); }
+    if out_import.is_some() {
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     }
     if prof {
         PROFILE.with(|m| {
@@ -537,6 +548,7 @@ pub fn run(
             *m.entry("calls".into()).or_insert(0.0) += 1.0;
         });
     }
+    let t_rd = std::time::Instant::now() - std::time::Duration::from_secs_f64(t_rd);
     // Release imported memory now, while the numpy arrays are certainly still alive.
     if in_whole.is_none() { b_in.destroy(); }
     if out_whole.is_none() { b_out.destroy(); }
