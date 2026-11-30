@@ -38,23 +38,33 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let ox = bxi * 8 - 8; let oy = byi * 8 - 8;
             let ww = win(x - ox) * win(y - oy);
             let bi = u32(byi) * P.nbx + u32(bxi);
+            // Each reference's vector and SAD are read once for all three planes; each plane's
+            // sums are still taken in the same order.
+            var vs: array<f32, 3>; var vl: array<f32, 3>; var ns: array<f32, 3>; var nl: array<f32, 3>;
             for (var p = 0u; p < 3u; p++) {
-                let th = select(P.th_c, P.th_y, p == 0u);
                 let s0 = sample(t, p, x, y);
-                var vs = s0; var vl = s0; var ns = 1.0; var nl = 1.0;
-                for (var k = 0u; k < nk; k++) {
-                    let pi = lookup[t * nk + k];
-                    if (pi < 0) { continue; }
-                    let fi = u32(pi) * P.nbx * P.nby + bi;
-                    let w = wt(fsad[fi], th);
+                vs[p] = s0; vl[p] = s0; ns[p] = 1.0; nl[p] = 1.0;
+            }
+            for (var k = 0u; k < nk; k++) {
+                let pi = lookup[t * nk + k];
+                if (pi < 0) { continue; }
+                let fi = u32(pi) * P.nbx * P.nby + bi;
+                let sd = fsad[fi];
+                if (sd >= max(P.th_y, P.th_c)) { continue; }
+                let rf = select(t + 1u + k / 2u, t - 1u - k / 2u, (k & 1u) == 0u);
+                let rx = x + fvx[fi]; let ry = y + fvy[fi];
+                let is_light = k / 2u + 1u <= P.light_tr;
+                for (var p = 0u; p < 3u; p++) {
+                    let w = wt(sd, select(P.th_c, P.th_y, p == 0u));
                     if (w <= 0.0) { continue; }
-                    let rf = select(t + 1u + k / 2u, t - 1u - k / 2u, (k & 1u) == 0u);
-                    let v = sample(rf, p, x + fvx[fi], y + fvy[fi]);
-                    vs += w * v; ns += w;
-                    if (k / 2u + 1u <= P.light_tr) { vl += w * v; nl += w; }
+                    let v = sample(rf, p, rx, ry);
+                    vs[p] += w * v; ns[p] += w;
+                    if (is_light) { vl[p] += w * v; nl[p] += w; }
                 }
-                acc_s[p] += ww * vs / ns;
-                acc_l[p] += ww * vl / nl;
+            }
+            for (var p = 0u; p < 3u; p++) {
+                acc_s[p] += ww * vs[p] / ns[p];
+                acc_l[p] += ww * vl[p] / nl[p];
             }
         }
     }
