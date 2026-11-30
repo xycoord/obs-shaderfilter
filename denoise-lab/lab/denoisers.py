@@ -393,14 +393,28 @@ def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb):
     return best[1:]
 
 
+def _gpu_mem_mb(adapter):
+    import os
+    if os.environ.get("GIGDENOISE_MEM_MB"):
+        return int(os.environ["GIGDENOISE_MEM_MB"])
+    if "(Metal)" in adapter:
+        ram_mb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 2 ** 20
+        return int(min(max(ram_mb // 4, 2048), 8192))
+    return 2048
+
+
 def gpu_blend(frames, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-              energy_sigma=3.0, search_range=4, margin=96, mem_mb=2048):
+              energy_sigma=3.0, search_range=4, margin=96, mem_mb=None):
     """Round 5 on the GPU (wgpu compute shaders); same parameters as rust_blend.
 
     The clip is processed in overlapping pieces that fit in GPU memory: windows of frames (with
     tr frames of context each side) and, if needed, spatial tiles (with `margin` pixels of
-    context). _gpu_plan picks the split with the least extra work for a working set of mem_mb."""
+    context). _gpu_plan picks the split with the least extra work for a working set of mem_mb.
+    mem_mb defaults to GIGDENOISE_MEM_MB if set, else a quarter of system memory (at most 8192)
+    on Metal, where the GPU shares system memory, else 2048."""
     import gigdenoise_gpu
+    if mem_mb is None:
+        mem_mb = _gpu_mem_mb(gigdenoise_gpu.adapter())
     frames = np.asarray(frames, np.float32)
     t_len, h, w, _ = frames.shape
     tiles_y, tiles_x, span = _gpu_plan(t_len, h, w, tr, margin, mem_mb, gigdenoise_gpu.max_binding() / 2 ** 20)
