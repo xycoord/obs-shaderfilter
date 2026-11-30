@@ -55,22 +55,23 @@ def bench(name, x, repeats):
     return statistics.median(times)
 
 
-print(f"machine: {platform.processor() or platform.machine()}, {platform.system()} {platform.release()}")
-try:
-    import gigdenoise_gpu
-    print("GPU adapter:", gigdenoise_gpu.adapter())
-except Exception as e:  # noqa: BLE001
-    print("GPU not available:", e)
-for (h, w) in [(1080, 1920), (2160, 3840)]:
+if __name__ == "__main__":
+    print(f"machine: {platform.processor() or platform.machine()}, {platform.system()} {platform.release()}")
     try:
-        x, kind = load(13, h, w)
-    except MemoryError:
-        print(f"{w}x{h}: not enough memory for the input")
-        continue
-    for name in ("rust_blend", "gpu_blend"):
+        import gigdenoise_gpu
+        print("GPU adapter:", gigdenoise_gpu.adapter())
+    except Exception as e:  # noqa: BLE001
+        print("GPU not available:", e)
+    for (h, w) in [(1080, 1920), (2160, 3840)]:
         try:
-            s = bench(name, x, 3)
-            fps = 1.0 / (s * w * h / 1e6)
-            print(f"{w}x{h} ({kind}) {name:11s}: {s:.4f} s per megapixel-frame = {fps:.2f} frames/s at this size")
-        except Exception as e:  # noqa: BLE001
-            print(f"{w}x{h} {name}: failed: {e}")
+            x, kind = load(13, h, w)
+        except MemoryError:
+            print(f"{w}x{h}: not enough memory for the input")
+            continue
+        for name in ("rust_blend", "gpu_blend"):
+            try:
+                s = bench(name, x, 3)
+                fps = 1.0 / (s * w * h / 1e6)
+                print(f"{w}x{h} ({kind}) {name:11s}: {s:.4f} s per megapixel-frame = {fps:.2f} frames/s at this size")
+            except Exception as e:  # noqa: BLE001
+                print(f"{w}x{h} {name}: failed: {e}")

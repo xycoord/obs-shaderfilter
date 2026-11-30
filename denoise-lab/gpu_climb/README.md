@@ -1,0 +1,113 @@
+# Speeding up the GPU denoiser on your own machine
+
+This is a handover for carrying on the speed work on the GPU denoiser (`gpu_blend`) on other hardware:
+an M1 MacBook and a PC with an Nvidia RTX 2070. It is written so you, or a Claude Code session working
+for you, can pick it up cold. Start a session in this repository and point it at this file.
+
+## Where things stand
+
+The work is on the branch `claude/gpu-speed-lnl`. It was tuned on an Intel laptop (Core Ultra 5 226V,
+Arc 130V integrated graphics, Vulkan on Linux), where it went from 0.98 to 0.032 seconds per
+megapixel-frame at 1080p. That is about 15 frames a second at 1080p, against about 10 for the Rust CPU
+version on the same laptop. The full round-by-round record, including what was tried and undone, is in
+`records/speed_log.md` under "GPU speed climb on an Intel Arc 130V laptop".
+
+None of the tuning has been measured on Apple or Nvidia hardware, so treat every choice below as a
+starting point to re-test rather than a result that carries over.
+
+## How the denoiser is built
+
+- **Python** (`lab/denoisers.py`, `gpu_blend`) plans how to split the clip into tiles and frame
+  windows so each piece fits in a memory budget (`mem_mb`, default 2048), then makes one call into
+  the GPU crate.
+- **Rust host code** (`gpu/src/lib.rs`) uses `wgpu`, which runs on Vulkan, Metal or DirectX 12. It
+  creates the buffers, runs the stages and copies results back into the numpy output.
+- **Shaders** (`gpu/src/wgsl/*.wgsl`) are written in WGSL. The stages are: forward colour transform,
+  brightness pyramid, 8-bit packing of the brightness (`pack.wgsl`), hierarchical block-matching
+  motion search (`search.wgsl`), temporal averaging (`degrain.wgsl`), blurs for a texture measure,
+  and the final mix and inverse transform.
+
+On the Intel laptop at 1080p the time split was roughly: motion search 34–41 %, averaging 20 %,
+copies between numpy and the GPU 17–30 %, blurs 7 %. Run `gpu_climb/profile.py` to get the split on
+your machine first, because it will be different.
+
+## Building and measuring
+
+Follow `LAPTOP.md` to set up Python and build both crates, but check out `claude/gpu-speed-lnl`
+instead of the branch it names. After any change to Rust or WGSL, rebuild with
+`cd gpu && maturin develop --release`.
+
+All commands run from `denoise-lab/`:
+
+- `python bench_laptop.py` compares the Rust CPU version with the GPU version at 1080p and 4K.
+- `python gpu_climb/climb.py` is the speed measure: the median seconds per megapixel-frame over
+  several runs. Add `--save NAME` to keep the output and `--vs NAME` to check a later build gives the
+  same output.
+- `python gpu_climb/quality.py --save base`, then `--vs base` after a change, is the quality guard.
+  It uses three synthetic scenes, one of which has large, uneven motion that catches a weakened motion
+  search. A change passes if every scene stays within 0.05 dB overall and 0.15 dB on the worst 5 % of
+  regions. Make your own `base` on your machine before changing anything, because GPU arithmetic can
+  differ slightly between vendors.
+- `python gpu_climb/profile.py` (add `--4k` for 4K) prints time per stage.
+
+The method that worked: measure the unchanged code twice to learn how noisy the timings are, then
+change one thing at a time, keep it only if it beats the noise and passes the quality guard, and
+commit each kept change. On a laptop, keep it plugged in and in performance mode, because battery
+mode moved the numbers by several times.
+
+## Lessons from the Intel climb
+
+- **The motion search is limited by memory reads, not arithmetic.** Shrinking the brightness it reads,
+  first to half-float and then to 8 bits packed four to a word, gave the biggest search wins. Spreading
+  each block across a subgroup, using textures, and caching tiles in workgroup memory all made it
+  slower on Intel. A discrete Nvidia card has very different memory and caches, so these may be
+  worth re-trying there.
+- **The 8-bit packing assumes brightness runs from 0 to about 100** under the default noise transform
+  (`LUM_SCALE = 102` in `pack.wgsl` and `search.wgsl`). A transform with a wider range needs that
+  changed.
+- **Spatial tiling changes the output slightly; frame windows don't.** Bigger tiles mean less repeated
+  work at the overlaps, which is why the planner picks the split with the least total work. With
+  more GPU memory, raising `mem_mb` should help.
+- **8×8 workgroups were fastest for the search on Intel.** Re-test on other GPUs: Apple and Nvidia
+  both run 32-wide.
+
+## What to try on each machine
+
+**Nvidia RTX 2070 (Windows).** This card has its own 8 GB of fast memory, so the arithmetic and memory
+advantages a GPU normally has should show here. The main new cost is that frames cross the PCIe bus:
+copying a 13-frame 1080p clip each way should take on the order of 25 ms, which matters at these
+speeds. Things worth trying:
+- Overlap copying with computing, so the next window uploads while the current one runs.
+- Raise `mem_mb` towards what the card can hold, to cut tile overlap.
+- Re-try the search ideas that lost on Intel: subgroup operations, workgroup-memory tiles, different
+  workgroup shapes.
+- wgpu may choose DirectX 12 or Vulkan on Windows; it's worth checking which is faster
+  (`gigdenoise_gpu.adapter()` shows which one it picked).
+
+**M1 MacBook.** Like the Intel laptop, the M1 shares one memory between CPU and GPU, so the copies
+are pure overhead and the lessons from Intel mostly apply. wgpu runs on Metal there.
+- The zero-copy option described below is Vulkan-only, so on the Mac the code silently uses the
+  copying path. Metal has its own way to use program memory in place (`newBufferWithBytesNoCopy`),
+  which needs page-aligned memory. It is the most likely large win on the Mac.
+- Check what largest buffer Metal allows (`gigdenoise_gpu.max_binding()`), because the planner
+  limits tile sizes by it.
+
+## The zero-copy option and its open problem
+
+Setting `GIGDENOISE_IMPORT=1` makes the GPU use the numpy arrays' memory in place, through the Vulkan
+extension `VK_EXT_external_memory_host`, instead of copying frames in and out. On the Intel laptop it
+was 14 % faster at 1080p and 11 % faster at 4K, with identical output. It is off by default because
+it twice crashed the GPU (Vulkan "device lost") at 4K while the laptop was short of memory and
+swapping. The likely cause is the kernel moving the imported memory while the GPU uses it. It only
+matters for integrated GPUs, so it is irrelevant on the 2070.
+
+## Other things to know
+
+- A separate session added a neighbour-refinement pass to the motion search (commit `ee8a05f` on
+  `claude/eloquent-franklin-pq7l0v`). It changes the output and is not merged into this branch. It
+  touches the same files, so decide whether you want it before starting, since merging it later
+  means redoing conflicts.
+- The quality guard only uses synthetic scenes. Before relying on any change that alters the output,
+  check it on real footage with the lab's test set (see `README.md`).
+- Speeds are in seconds per megapixel-frame. A 1080p frame is about 2.07 megapixels, so frames per
+  second at 1080p is 0.482 divided by the figure.

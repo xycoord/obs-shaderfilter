@@ -12,7 +12,7 @@ local Claude Code session (or you) can follow them on Windows, macOS or Linux.
 
        git clone https://github.com/xycoord/obs-shaderfilter
        cd obs-shaderfilter
-       git checkout claude/eloquent-franklin-pq7l0v
+       git checkout claude/gpu-speed-lnl
        cd denoise-lab
 
 4. Make a Python environment and install the tools:
