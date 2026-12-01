@@ -608,3 +608,16 @@ these runs were all under memory pressure and vary between runs.
   One round only (a repeat was stopped when the drive had to be unplugged), so the 4K default stays
   k = 24; `GIGDENOISE_CLIP_K` sets it for measuring. A smaller k at 4K on 16 GB Macs looks worth
   confirming.
+- **Follow-up, same day:** two more rounds on `A_0005C022` (3 s in) and one on `V_0010C003`:
+
+  | k at 4K | fps | peak | swapped out |
+  |---|---|---|---|
+  | 24 | 6.1, 6.9, 6.3 | 8.9 GB | 2.7-7.0 GB |
+  | 16 | 6.2, 6.6 | 6.7 GB | 0.2-0.6 GB |
+  | 12 | 6.8, 6.7, 6.4 | 5.6 GB | 0-0.3 GB |
+
+  So on macOS the tool now reads 12 new frames per call at 4K (24 elsewhere). The output is not
+  byte-identical to k = 24, because a 24-frame call fits in two column tiles where a 36-frame one
+  needed three, and spatial tiling changes the output slightly: on 5 s of `V_0010C003`, 2.9 % of
+  samples differ, 0.03 % by more than 2 codes (out of 1023), at most 59. Chunking itself still
+  changes nothing (`tests/test_denoise_clip.py`).

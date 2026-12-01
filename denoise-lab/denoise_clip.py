@@ -124,7 +124,10 @@ def denoise(src, dst, info, a):
                            + [*codec_args(a.codec), *(tail_args(info, a) if a.codec != "raw" else []), str(dst)],
                            stdin=subprocess.PIPE, bufsize=fsize)
 
-    k = 48 if w * h <= 2_100_000 else 24        # new frames read per GPU call
+    # New frames read per GPU call. On a Mac the CPU and GPU share memory, and at 4K 24 frames a call
+    # peaked at 8.9 GB and pushed a 16 GB M1 Pro into swap; 12 peaks at 5.6 GB with no swapping and
+    # ran at 6.7-6.8 fps against 6.1-6.9 (the GPU work per frame is within 10 % either way).
+    k = 48 if w * h <= 2_100_000 else 12 if sys.platform == "darwin" else 24
     k = int(os.environ.get("GIGDENOISE_CLIP_K", k))  # for measuring
     # Widths that are a multiple of 4 (1080p, 4K) go through the GPU as the camera's own 10-bit
     # 4:2:2 samples (gpu_blend_yuv), a third of the bytes of float RGB and no CPU conversion; other
