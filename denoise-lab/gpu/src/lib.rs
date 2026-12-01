@@ -344,6 +344,7 @@ impl Gpu {
         let mut map = self.queue
             .write_buffer_with(buf, (a * h * row_bytes) as u64, std::num::NonZeroU64::new(((b - a) * h * row_bytes) as u64).unwrap())
             .expect("write_buffer_with");
+        // One thread: this runs at about 9 GB/s, and splitting it across threads gained nothing.
         let mut tmp: Vec<f32> = vec![];
         for i in 0..(b - a) * h {
             let src = v.slice(s![a + i / h, i % h, .., ..]);
@@ -376,6 +377,14 @@ fn open_is_import(device: &wgpu::Device, ext_name: &std::ffi::CStr) -> bool {
 fn libc_page() -> usize {
     extern "C" { fn getpagesize() -> i32; }
     unsafe { getpagesize() as usize }
+}
+
+/// Threads for copying results back into numpy: GIGDENOISE_COPY_THREADS, else half the logical
+/// CPUs (at most 8).
+fn copy_threads() -> usize {
+    std::env::var("GIGDENOISE_COPY_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+        std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(1, 8)).unwrap_or(1)
+    })
 }
 
 fn gauss_kernel(sigma: f32) -> Vec<f32> {
@@ -411,6 +420,7 @@ pub fn run(
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32,
     hp_sigma: f32, energy_sigma: f32, range: u32,
 ) {
+    let t_start = std::time::Instant::now();
     let (t_len, h, w, _) = input.dim();
     let (t, hh, ww) = (t_len as u32, h as u32, w as u32);
     let nbx = (ww + 8) / 8 + 1;
@@ -569,28 +579,44 @@ pub fn run(
     let frame_words = oh * ow * 3;
     let mut pending: Option<(wgpu::Buffer, usize, usize, wgpu::SubmissionIndex)> = None;
     let mut t_rd = 0.0;
+    let mut dbg_t = [0.0f64; 3]; // GIGDENOISE_DBG: read-back wait, copy, release
+    let t_run = std::time::Instant::now();
     let mut drain = |(staging, a, b, idx): (wgpu::Buffer, usize, usize, wgpu::SubmissionIndex), out: &mut ArrayViewMut4<f32>| {
         let t0 = std::time::Instant::now();
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).unwrap();
+        let t1 = std::time::Instant::now();
         {
             let view = slice.get_mapped_range().expect("map");
             let res = bytemuck::cast_slice::<u8, f32>(&view);
+            // Rows are copied by several threads: one thread managed only about 3 GB/s here
+            // (fresh output pages and mapped memory), well short of what the memory can do.
+            let nth = copy_threads().min(oh).max(1);
+            let rows = oh.div_ceil(nth);
             for ti in a..b {
-                for y in 0..oh {
-                    let r0 = ((ti - a) * oh + y) * ow * 3;
-                    let src = &res[r0..r0 + ow * 3];
-                    let mut dst = out.slice_mut(s![ti, y, .., ..]);
-                    match dst.as_slice_mut() {
-                        Some(d) => d.copy_from_slice(src),
-                        None => dst.iter_mut().zip(src).for_each(|(d, s)| *d = *s),
+                let mut frame = out.index_axis_mut(numpy::ndarray::Axis(0), ti);
+                std::thread::scope(|sc| {
+                    for (ci, mut chunk) in frame.axis_chunks_iter_mut(numpy::ndarray::Axis(0), rows).enumerate() {
+                        let base = ((ti - a) * oh + ci * rows) * ow * 3;
+                        let mut work = move || {
+                            for (y, mut dst) in chunk.outer_iter_mut().enumerate() {
+                                let src = &res[base + y * ow * 3..base + (y + 1) * ow * 3];
+                                match dst.as_slice_mut() {
+                                    Some(d) => d.copy_from_slice(src),
+                                    None => dst.iter_mut().zip(src).for_each(|(d, s)| *d = *s),
+                                }
+                            }
+                        };
+                        if nth == 1 { work() } else { sc.spawn(work); }
                     }
-                }
+                });
             }
         }
+        let t2 = std::time::Instant::now();
         staging.destroy();
         t_rd += t0.elapsed().as_secs_f64();
+        dbg_t[0] += (t1 - t0).as_secs_f64(); dbg_t[1] += (t2 - t1).as_secs_f64(); dbg_t[2] += t2.elapsed().as_secs_f64();
     };
     let mut enc = Some(enc);
     for a in (0..ot).step_by(per) {
@@ -631,6 +657,10 @@ pub fn run(
     if let Some(prev) = pending.take() { drain(prev, out); }
     if out_import.is_some() {
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    }
+    if std::env::var_os("GIGDENOISE_DBG").is_some() {
+        eprintln!("tile {}x{}x{}: whole run() {:.0} ms; upload {:.0} ms; search..end {:.0} ms; read-back wait {:.0} ms, copy {:.0} ms, release {:.0} ms",
+            ot, oh, ow, t_start.elapsed().as_secs_f64() * 1e3, t_up * 1e3, t_run.elapsed().as_secs_f64() * 1e3, dbg_t[0] * 1e3, dbg_t[1] * 1e3, dbg_t[2] * 1e3);
     }
     if prof {
         PROFILE.with(|m| {
