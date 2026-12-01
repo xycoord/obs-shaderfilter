@@ -201,8 +201,12 @@ fn sad(cur: u32, rf: u32, ox: i32, oy: i32, dx: i32, dy: i32, best: f32) -> f32 
 // sad()'s full sums. (sad() may stop early with a partial sum that is already >= best; a full sum
 // is too, so every comparison comes out the same.)
 
-// One row's SAD added in sad()'s order.
+// One row's SAD added in sad()'s order (with SAD_INT, as a whole number of byte steps, exact).
 fn acc_row(s: f32, c: vec4<u32>, r: vec4<u32>) -> f32 {
+    if (SAD_INT) {
+        return s + f32(lane_sum((lanes(absdiff4(c.x, r.x)) + lanes(absdiff4(c.y, r.y)))
+                              + (lanes(absdiff4(c.z, r.z)) + lanes(absdiff4(c.w, r.w)))));
+    }
     var t = s;
     let d0 = abs(unpack4x8unorm(c.x) - unpack4x8unorm(r.x));
     let d1 = abs(unpack4x8unorm(c.y) - unpack4x8unorm(r.y));
@@ -281,12 +285,14 @@ fn nbr8(cur: u32, rf: u32, ox: i32, oy: i32, c: vec2<i32>) -> Nbr {
         c0 = cp;
         ri += w4;
     }
+    if (SAD_INT) { return Nbr(a * K16, b * K16); }      // as sad()
     return Nbr(a * 102.0 / 256.0, b * 102.0 / 256.0);  // as sad(): s * 102 / bb
 }
 
 // NBR8: the diamond steps score their 4 neighbours in one nbr8 pass (8-9 % faster full-resolution
 // search on an RTX 2070 SUPER, identical output). NBR_DIAG: the pass also keeps the 4 diagonal
 // sums for the polish; that was 17 % slower (twice the arithmetic, no early exit), so it is off.
+// On an M1 Pro NBR8 was slower with float sums and 11 % faster with SAD_INT; NBR_DIAG 30 % slower.
 const NBR8: bool = true;
 const NBR_DIAG: bool = false;
 const NSEEN: u32 = 16u;

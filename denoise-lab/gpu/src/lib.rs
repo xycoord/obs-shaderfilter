@@ -175,7 +175,8 @@ impl Gpu {
             let metal = info.backend == wgpu::Backend::Metal && std::env::var_os("GIGDENOISE_SEARCH_PLAIN").is_none_or(|v| v != "0");
             let cur_tile = std::env::var("GIGDENOISE_SEARCH_TILE").map(|v| v == "1").unwrap_or(nv);
             // Integer SADs on the packed bytes and reference rows read in pairs of words (see
-            // search.wgsl): search 42 % faster on an M1 Pro, untried elsewhere, so Metal only.
+            // search.wgsl), and with them the one-pass neighbour sums back on: search 50 % faster
+            // on an M1 Pro, untried elsewhere, so Metal only.
             // GIGDENOISE_SEARCH_INT=0/1 overrides.
             let search_int = std::env::var("GIGDENOISE_SEARCH_INT").map(|v| v == "1").unwrap_or(info.backend == wgpu::Backend::Metal);
             let desc = wgpu::ShaderModuleDescriptor {
@@ -188,11 +189,12 @@ impl Gpu {
                     // Without the patch, declare no workgroup memory: Metal reserves it even when unused.
                     .replace("var<workgroup> tile: array<u32, TW * TH>;", if cur_tile { "var<workgroup> tile: array<u32, TW * TH>;" } else { "var<workgroup> tile: array<u32, 1>;" })
                     // On Metal the search skips its tried-vector list (a dynamically indexed private
-                    // array, slow there) and the one-pass neighbour sums: search 27 % faster on an
-                    // M1 Pro, identical output (re-scoring a vector can't change the best).
+                    // array, slow there) and, with float SADs, the one-pass neighbour sums: search
+                    // 27 % faster on an M1 Pro, identical output (re-scoring a vector can't change
+                    // the best).
                     .replace("const NSEEN: u32 = 16u;", if metal { "const NSEEN: u32 = 0u;" } else { "const NSEEN: u32 = 16u;" })
                     .replace("var<private> seen: array<vec2<i32>, 16>;", if metal { "var<private> seen: array<vec2<i32>, 1>;" } else { "var<private> seen: array<vec2<i32>, 16>;" })
-                    .replace("const NBR8: bool = true;", if metal { "const NBR8: bool = false;" } else { "const NBR8: bool = true;" })
+                    .replace("const NBR8: bool = true;", if metal && !search_int { "const NBR8: bool = false;" } else { "const NBR8: bool = true;" })
                     .replace("const SAD_INT: bool = false;", &format!("const SAD_INT: bool = {search_int};"))
                     .replace("const VEC_REF: bool = false;", &format!("const VEC_REF: bool = {search_int};")).into()),
             };
