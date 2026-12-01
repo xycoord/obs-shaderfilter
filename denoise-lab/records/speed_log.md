@@ -235,9 +235,27 @@ found, and these are now fixed:
 - Older bugs: every process using the GPU crashed at exit (the device is now leaked at shutdown),
   and a one-frame clip or `tr=0` panicked on an empty buffer (buffers are now at least one word).
 
-Still open: the memory budget is 3/4 of the card's memory, not of what is free, so other programs
-holding VRAM can push a run into shared memory.
+It also noted that the memory budget ignored VRAM other programs hold; that is fixed below.
 Default output is bit-identical to before the fixes, and speed is unchanged.
+
+### Memory budget from free VRAM (2026-12-01, RTX 2070 SUPER)
+
+The budget for a discrete GPU was 3/4 of its memory whatever else was using it. It is now capped
+by what the driver says this process can still allocate (`VK_EXT_memory_budget`, heap budget minus
+usage, counting this process's pooled buffers as free), less 512 MB, with a floor of 512 MB:
+`gigdenoise_gpu.available_memory()`. With the card free nothing changes (7019 MB free, so still
+5991 MB and the same plan). 4K, steady state, median of three runs after a warm-up:
+
+| | free-memory budget | old fixed 5991 MB |
+|---|---|---|
+| nothing else on the GPU | 0.75-0.79 s (5991 MB, 2 tiles) | 0.80 s |
+| another process holding about 5 GB, idle | 1.27-1.30 s (4500 MB, 3 tiles) | 1.51 s |
+| another process holding about 5 GB, busy | 2.09-2.52 s (4491 MB, 3 tiles) | 2.98 s |
+
+With the old budget the card ran at 7.7-7.8 GB of 8 GB; with the new one at about 4.5-4.8 GB, as
+Windows can then move the other process's idle memory out. On Windows the driver's budget lets a
+process use more than is physically free (it pages other processes out), so the cap is gentler
+than nvidia-smi's free figure; on Linux, where over-allocating fails instead, it matters more.
 
 ### Real-footage check (2026-12-01, RTX 2070 SUPER)
 

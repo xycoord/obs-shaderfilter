@@ -42,9 +42,28 @@ struct HostImport {
     align: usize,
 }
 
+/// VK_EXT_memory_budget query for the discrete GPU's own memory heap.
+struct VramBudget {
+    inst: ash::Instance,
+    pd: ash::vk::PhysicalDevice,
+    heap: usize,
+}
+
+impl VramBudget {
+    /// Bytes of the heap this process could still allocate: the driver's budget for it minus
+    /// everything currently allocated from it (by this process included).
+    fn free(&self) -> u64 {
+        let mut b = ash::vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = ash::vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        unsafe { self.inst.get_physical_device_memory_properties2(self.pd, &mut p2) };
+        b.heap_budget[self.heap].saturating_sub(b.heap_usage[self.heap])
+    }
+}
+
 pub struct Gpu {
     pub max_binding: u64,
     pub discrete_mem: u64,
+    budget: Option<VramBudget>,
     wg: std::collections::HashMap<&'static str, (u32, u32)>,
     host: Option<HostImport>,
     /// Metal: wrap program memory with newBufferWithBytesNoCopy (shared CPU/GPU memory).
@@ -66,16 +85,26 @@ impl Gpu {
         let info = adapter.get_info();
         // A discrete GPU's own memory (its largest device-local heap), so the planner can use
         // more of it; 0 for integrated GPUs, which share system memory, and non-Vulkan backends.
-        let discrete_mem = if info.device_type == wgpu::DeviceType::DiscreteGpu {
+        // Where VK_EXT_memory_budget is supported (wgpu-hal enables it then), also keep what's needed
+        // to ask how much of that heap is free right now (available_memory()).
+        let (discrete_mem, budget) = if info.device_type == wgpu::DeviceType::DiscreteGpu {
             unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }.map(|ha| {
                 let inst = ha.shared_instance().raw_instance();
-                let mp = unsafe { inst.get_physical_device_memory_properties(ha.raw_physical_device()) };
-                mp.memory_heaps[..mp.memory_heap_count as usize].iter()
-                    .filter(|h| h.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
-                    .map(|h| h.size).max().unwrap_or(0)
-            }).unwrap_or(0)
+                let pd = ha.raw_physical_device();
+                let mp = unsafe { inst.get_physical_device_memory_properties(pd) };
+                let heap = mp.memory_heaps[..mp.memory_heap_count as usize].iter().enumerate()
+                    .filter(|(_, h)| h.flags.contains(ash::vk::MemoryHeapFlags::DEVICE_LOCAL))
+                    .max_by_key(|(_, h)| h.size);
+                let has_budget = unsafe { inst.enumerate_device_extension_properties(pd) }
+                    .map(|v| v.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME)))
+                    .unwrap_or(false);
+                match heap {
+                    Some((i, h)) => (h.size, has_budget.then(|| VramBudget { inst: inst.clone(), pd, heap: i })),
+                    None => (0, None),
+                }
+            }).unwrap_or((0, None))
         } else {
-            0
+            (0, None)
         };
         let mut limits = wgpu::Limits::default();
         let al = adapter.limits();
@@ -213,7 +242,7 @@ impl Gpu {
             });
             pipes.insert(name, pipe);
         }
-        Ok(Gpu { max_binding, discrete_mem, wg, host, metal_import, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
+        Ok(Gpu { max_binding, discrete_mem, budget, wg, host, metal_import, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
     }
 
     /// A storage buffer holding `bytes`, at least one word long: a binding can't be empty, which a
@@ -827,6 +856,21 @@ fn discrete_memory() -> PyResult<u64> {
     }
 }
 
+/// Bytes of the discrete GPU's own memory free for this process right now (the driver's budget
+/// minus what is in use), counting buffers held in the reuse pool as free, since they are either
+/// reused or released by the next call. 0 when it can't be read (no VK_EXT_memory_budget, not a
+/// discrete GPU, or not Vulkan).
+#[pyfunction]
+fn available_memory() -> PyResult<u64> {
+    match gpu_ref() {
+        Ok(gpu) => Ok(gpu.budget.as_ref().map(|b| {
+            let pooled: u64 = POOL.with(|p| p.borrow().free.iter().map(|e| e.0).sum());
+            b.free() + pooled
+        }).unwrap_or(0)),
+        Err(e) => Err(pyo3::exceptions::PyRuntimeError::new_err(e.clone())),
+    }
+}
+
 /// Denoise `frames` ([T][H][W][3]) piece by piece into `out` (same shape). Each tile is
 /// (S, E, Y0, Y1, X0, X1, s, e, y0, y1, x0, x1): frames[S:E, Y0:Y1, X0:X1] are denoised together
 /// and the part out[s:e, y0:y1, x0:x1] is kept. Where the driver allows, frames and out are each
@@ -909,5 +953,6 @@ fn gigdenoise_gpu(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(discrete_memory, m)?)?;
     m.add_function(wrap_pyfunction!(profile, m)?)?;
     m.add_function(wrap_pyfunction!(release_pool, m)?)?;
+    m.add_function(wrap_pyfunction!(available_memory, m)?)?;
     Ok(())
 }

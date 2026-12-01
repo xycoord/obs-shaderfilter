@@ -393,7 +393,13 @@ def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb):
     return best[1:]
 
 
-def _gpu_mem_mb(adapter, discrete_bytes=0):
+def _gpu_mem_mb(adapter, discrete_bytes=0, free_bytes=0):
+    """Working-set budget in MB for gpu_blend's planner (see gpu_blend's docstring).
+
+    On a discrete GPU, free_bytes (gigdenoise_gpu.available_memory(): what the driver says this
+    process can still allocate) caps the budget, less 512 MB for wgpu's staging and other small
+    buffers, so that other programs holding graphics memory don't push a run into shared memory.
+    The floor of 512 MB still plans small pieces when almost nothing is free."""
     import os
     if os.environ.get("GIGDENOISE_MEM_MB"):
         return int(os.environ["GIGDENOISE_MEM_MB"])
@@ -401,7 +407,10 @@ def _gpu_mem_mb(adapter, discrete_bytes=0):
         ram_mb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 2 ** 20
         return int(min(max(ram_mb // 4, 2048), 8192))
     if discrete_bytes:
-        return max(2048, int(0.75 * discrete_bytes / 2 ** 20))
+        mb = max(2048, int(0.75 * discrete_bytes / 2 ** 20))
+        if free_bytes:
+            mb = min(mb, max(512, int(free_bytes / 2 ** 20) - 512))
+        return mb
     return 2048
 
 
@@ -413,11 +422,13 @@ def gpu_blend(frames, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_h
     tr frames of context each side) and, if needed, spatial tiles (with `margin` pixels of
     context). _gpu_plan picks the split with the least extra work for a working set of mem_mb.
     mem_mb defaults to GIGDENOISE_MEM_MB if set; else a quarter of system memory (at most 8192)
-    on Metal, where the GPU shares system memory; else 3/4 of a discrete GPU's own memory; else
-    2048 (an integrated GPU, which shares, and can push into swap, the system's memory)."""
+    on Metal, where the GPU shares system memory; else 3/4 of a discrete GPU's own memory, capped
+    by what is free on it right now; else 2048 (an integrated GPU, which shares, and can push
+    into swap, the system's memory)."""
     import gigdenoise_gpu
     if mem_mb is None:
-        mem_mb = _gpu_mem_mb(gigdenoise_gpu.adapter(), gigdenoise_gpu.discrete_memory())
+        free = getattr(gigdenoise_gpu, "available_memory", lambda: 0)()
+        mem_mb = _gpu_mem_mb(gigdenoise_gpu.adapter(), gigdenoise_gpu.discrete_memory(), free)
     frames = np.asarray(frames, np.float32)
     t_len, h, w, _ = frames.shape
     tiles_y, tiles_x, span = _gpu_plan(t_len, h, w, tr, margin, mem_mb, gigdenoise_gpu.max_binding() / 2 ** 20)
