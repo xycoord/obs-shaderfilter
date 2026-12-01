@@ -479,3 +479,59 @@ Notes:
   transform 10 %, final mix 6 %. The blurs (four one-axis passes over one plane per frame) are now
   nearly as large as the averaging and haven't been tuned for Metal.
 
+
+### Sixth session: Metal-specific blurs (same M1 Pro)
+
+The texture measure blurs the light brightness plane twice (sigma 1.5, 13 taps, then sigma 3, 25
+taps), each as an x pass and a y pass, with hp2 squaring the difference in between. Stage times are
+from `gpu_climb/search_time.py --stage blur` (13-frame 1080p clip); whole-run figures from `climb.py`,
+alternating the two settings being compared. Every kept change gives bit-identical output (checked
+with `climb.py --vs`, and on fourteen small frame sizes against `blur.wgsl`, with a deliberately broken
+shader as a control), so the quality guard passes unchanged.
+
+| Round | Change | Blur + hp2, 1080p | Result |
+|---|---|---|---|
+| start | `blur.wgsl` + `hp2.wgsl`, as handed over | 57 + 5 ms | |
+| 44 | sliding window: each thread makes N outputs along the blur's axis, loading each sample and tap once; plain indexing away from the edges | N=1: 40-44, N=2: 33-36, N=4: 30-32, N=8: 30-35 | N=4 kept |
+| 45 | workgroup shapes for round 44 (8x8, 32x2, 64x1, 16x4, 32x1, 16x8) | 30-32; 4x16 39-41 | 8x8 stays |
+| 46 | compile-time radius (fully unrollable loops) instead of the uniform | no change | undone |
+| 47 | hp2 folded into the first blur's y pass | 34 in all, against 30 + 5 | kept |
+| 48 | rows read a vec4 at a time: x pass makes one vec4 of outputs from the vec4s around it, with the taps zero-padded so each lines up with a fixed component; y pass makes four rows of one vec4 | x passes 10.6 → 6.1 and 8 → 6.5, y passes 7.5 → 14.4 and 5.7 → 9.8 (8x8) | see 49 |
+| 49 | 256-thread workgroups for round 48 (16x16, 8x32, 32x8, 64x4, 256x1 all alike) | 21.5-23.6; y passes back to 5.5 | kept, 16x16 |
+| 50 | 256-thread workgroups for round 44's scalar shader; and for `forward` and `final` | 31-32; no change | not used |
+
+In a first check of three runs each, round 44 took the whole run from 0.0092 to 0.0082 s/MP at
+1080p with N=1 and to 0.0078 with N=4. Rounds 44-47
+(`blur_win.wgsl`): 0.0090-0.0100 → 0.0080-0.0082 at 1080p and 0.0123-0.016 → 0.0110 at 4K. Round
+48-49 (`blur4.wgsl`): 0.0079-0.0080 → 0.0076 at 1080p and 0.0110 → 0.0107 at 4K, over two
+alternating pairs of 9 runs.
+
+Notes:
+- `blur4.wgsl` needs a width that is a multiple of 4 (1080p, 4K and the 4K column tiles all are);
+  other widths use `blur_win.wgsl`. Both are Metal-only choices in `gpu/src/lib.rs`:
+  `GIGDENOISE_BLUR=win/plain` picks between them and `blur.wgsl` + `hp2.wgsl`, and
+  `GIGDENOISE_BLUR4=0` turns off the vec4 shader. Other platforms keep `blur.wgsl` and `hp2.wgsl`
+  unchanged, so their output and speed are as before. Both new shaders are untried on Intel and
+  Nvidia.
+- The RTX 2070 SUPER session's `blur.wgsl` (each 16x16 workgroup loads its strip into workgroup
+  memory, (light - blurred)^2 formed while loading the second blur), merged afterwards, takes 54 ms
+  here against 24 for `blur4.wgsl` in the same profile, with the same output, so Metal keeps
+  `blur4.wgsl`.
+- Round 48's y pass was twice as slow as round 44's with 64- or 128-thread workgroups and as fast
+  with any 256-thread shape. The x pass and the other stages didn't care. A likely reason is that the
+  Metal compiler gives each thread more registers when the workgroup is smaller, so fewer threads
+  run at once to hide memory latency, but this wasn't confirmed.
+- After round 49 each blur pass takes 5.5-6.5 ms in the profile whatever its radius, the same as
+  hp2's 5 ms, so the passes are no longer limited by their arithmetic. The profile also overstates
+  them now. Turning all four passes into empty shaders (output wrong, timing only) made the whole
+  run only 0.0003-0.0004 s/MP faster, about 4 % at 1080p, so the blurs cost about 8 ms of a real
+  1080p run, not the 22 ms the profile shows. That is the most any further blur work could save.
+  Fusing passes through workgroup memory (for example the first blur's y pass with the second
+  blur's x pass, which keeps the output identical) would save part of one pass, under 1 %, so it
+  wasn't tried.
+
+Final `bench_laptop.py`: GPU 0.0077 at 1080p (63 frames a second), against Rust CPU 0.046 (6x).
+The 4K figure in the same run, 0.0126, came with the Rust CPU version also 25 % slower than in the
+fifth session's run, so the Mac was hot; `climb.py` gives 0.0107 at 4K (about 11.3 frames a second).
+Remaining time at 1080p (`profile.py`, which overstates the short passes): search 39 %, averaging
+26 %, blurs 14 %, forward transform 12 %, final mix 6 %.

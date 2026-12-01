@@ -120,6 +120,12 @@ bytes, reference rows read in pairs of words, and an averaging shader (`degrain_
 works its weights out once per workgroup and reads all three planes of a sample in one 16-byte
 load. `GIGDENOISE_SEARCH_INT=0/1` and `GIGDENOISE_DEGRAIN=px/once` override them, and both are
 untried on Intel and Nvidia, where they may help too (Arc is also an integrated GPU).
+A sixth session did the same for the blurs (`blur_win.wgsl` and `blur4.wgsl`: several outputs per
+thread sliding along the blur's axis, rows read a vec4 at a time, hp2 folded in, 256-thread
+workgroups), for 0.0076 s/MP at 1080p (about 63 frames a second) and 0.0107 at 4K, with identical
+output; `GIGDENOISE_BLUR=win/plain` and `GIGDENOISE_BLUR4=0` override it. On Metal, `profile.py`
+now overstates short passes such as the blurs by 2-3x, so check a stage's real share by
+timing whole runs before working on it.
 `GIGDENOISE_WGSL_DIR=path` loads `<path>/<stage>.wgsl` in place of a built-in shader, for trying
 variants without rebuilding. Watch for shader changes that help one vendor and cost another:
 several have, and are chosen per backend in `gpu/src/lib.rs`. The notes below are the original plan.
