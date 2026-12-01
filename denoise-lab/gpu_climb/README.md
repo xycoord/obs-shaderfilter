@@ -92,7 +92,12 @@ A second session then worked on the search alone (`gpu_climb/search_time.py` tim
 full-resolution search). Padding the brightness with repeated edge pixels, unrolling the SAD rows,
 and scoring each diamond step's four neighbours in one pass took it from 109 to 47 ms at 1080p,
 for 0.0097 s per megapixel-frame overall (about 50 frames a second). These search changes apply on
-every GPU and haven't been measured on Intel or the Mac. The averaging is now the largest stage.
+every GPU and haven't been measured on Intel or the Mac.
+
+A third session sped up the averaging (`search_time.py --stage degrain`, optionally `--scene C`
+for uneven motion): blocks that share a vector for a reference now share their samples, taking it
+from about 86 to 49 ms, for 0.0083 s per megapixel-frame at 1080p (about 58 frames a second). At
+4K the run is now limited by copying results into numpy on the CPU, which is the next target there.
 
 Windows setup notes: the build needs the Visual Studio C++ build tools and a python.org Python
 (an MSYS Python, such as Inkscape's on PATH, won't do). If git has no identity on a new machine, set

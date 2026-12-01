@@ -171,6 +171,31 @@ Notes:
 - Remaining time at 1080p (stages one at a time): averaging 27 %, copies 34 % (overlapped in a
   normal run), search 20 %, forward 7 %, blurs 6 %. The averaging is now the largest GPU stage.
 
+### Third session: the averaging step (RTX 2070 SUPER)
+
+Measured with `gpu_climb/search_time.py --stage degrain` (median of 5 profiled runs; about 5 % noise
+between runs here), also on the quality guard's scenes with `--scene A/B/C`, since the benchmark's
+uniform pan could flatter changes that depend on the motion.
+
+| Round | Change | Averaging, 1080p benchmark | Result |
+|---|---|---|---|
+| start | after round 16 above | 86-90 ms | |
+| 17 | each (block, reference) vector and weight worked out once per 8x8 workgroup in workgroup memory | 80-83 ms | kept (folded into 18) |
+| 18 | references outer, blocks inner: a block whose vector equals an earlier block's reuses its samples | 49-51 ms | kept, output within 1e-7 |
+| 19 | planes stored a pixel at a time (one 16-byte read per sample) | 55 ms | undone (as on Intel) |
+| 20 | reuse decision and entry packing done once per workgroup | 56 ms vs 48-49 back to back | undone |
+| 21 | window weights from a 16-entry table instead of sin | 52-53 ms | undone (no gain) |
+
+Round 18 on the quality scenes, before → after: slow pan 83 → 53 ms, moving object 80 → 48 ms,
+uneven sub-pixel flow 94 → 44 ms. Neighbouring blocks share vectors often enough even under uneven
+motion; real footage with many independent motions will gain less.
+
+Final `bench_laptop.py`: GPU 0.0083 at 1080p (about 58 frames a second), against Rust CPU 0.035.
+At 4K the GPU is 0.0101-0.0113: the run is now limited by the CPU copying results into numpy
+(about 0.49 s per 13-frame 4K clip, including first touch of the fresh output array, against about
+0.68 s of GPU work), so the 4K figure barely moved this round. Speeding up that copy (several
+threads, or reusing an output array) is the next thing for 4K.
+
 ## GPU speed climb on an M1 Pro MacBook (16 GB, Metal, plugged in, Low Power Mode off)
 
 Seconds per megapixel-frame from `gpu_climb/climb.py` (median of 5 runs at 1080p, 3 at 4K). Quality
