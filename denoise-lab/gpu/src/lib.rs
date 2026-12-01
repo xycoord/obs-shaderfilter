@@ -75,6 +75,8 @@ pub struct Gpu {
     blur_win: bool,
     /// Blur outputs per thread along the blur's axis (blur_win.wgsl's BN; 1 for blur.wgsl).
     blur_n: u32,
+    /// Frames of at most this many pixels are averaged, blurred and mixed two at a time (Metal).
+    batch2_px: usize,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pub adapter_name: String,
@@ -284,7 +286,11 @@ impl Gpu {
             });
             pipes.insert(name, pipe);
         }
-        Ok(Gpu { max_binding, discrete_mem, budget, wg, host, metal_import, planes_px, blur_win, blur_n, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
+        // On an M1 Pro, one frame a batch with the batch-sized buffers made 720p-1440p 26-35 % slower
+        // than two (1080p 260 -> 196 ms per 13 frames); at 3200x1800 and 4K one and two were the same.
+        // lab/denoisers.py's _gpu_plan budgets the second frame's buffers by the same rule.
+        let batch2_px = if info.backend == wgpu::Backend::Metal { 4_000_000 } else { 0 };
+        Ok(Gpu { max_binding, discrete_mem, budget, wg, host, metal_import, planes_px, blur_win, blur_n, batch2_px, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
     }
 
     /// A storage buffer holding `bytes`, at least one word long: a binding can't be empty, which a
@@ -303,7 +309,12 @@ impl Gpu {
         POOL.with(|p| {
             let mut p = p.borrow_mut();
             if p.on {
-                if let Some(i) = p.free.iter().position(|e| e.0 == size) {
+                // The smallest free buffer that is big enough but at most a quarter bigger: tiles of
+                // different widths (the edge tiles have one margin, the middle ones two) then share
+                // the largest tile's buffers, each in its own role. The shaders index by the sizes
+                // in Params, so a bigger buffer doesn't change the output.
+                let fit = p.free.iter().enumerate().filter(|(_, e)| e.0 >= size && e.0 <= size + size / 4).min_by_key(|(_, e)| e.0).map(|(i, _)| i);
+                if let Some(i) = fit {
                     let (s, b) = p.free.swap_remove(i);
                     p.out.push((s, b.clone()));
                     return b;
@@ -731,7 +742,9 @@ pub fn run(
     // The buffers used only within a batch (strong, light, the blur temporaries, energy and the
     // copied-out output) hold one batch, not every frame (lt0 and lo0 in Params): about 60 of the
     // 80 bytes per pixel-frame this stage used to need, so more frames fit in GPU memory at once.
-    let per = std::env::var("GIGDENOISE_BATCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize).clamp(1, ot);
+    // On Metal, frames of up to 4 million pixels go two a batch (see batch2_px).
+    let per = std::env::var("GIGDENOISE_BATCH_FRAMES").ok().and_then(|v| v.parse().ok())
+        .unwrap_or(if h * w <= gpu.batch2_px { 2usize } else { 1 }).clamp(1, ot);
     let out_whole_given = matches!(&io, Io::Rgb { out_whole: Some(_), .. });
     let out_import = match &mut io {
         Io::Rgb { out, out_whole, .. } => match out_whole {
@@ -921,10 +934,10 @@ fn profile() -> std::collections::BTreeMap<String, f64> {
 }
 
 /// Storage buffers kept for reuse. Allocating and freeing a tile's few GB of buffers cost about
-/// 60 ms per 4K tile on an RTX 2070 SUPER, and wgpu zero-fills every new buffer. Pooling is on only
-/// while every piece in a call has the same shape (one tile, symmetric tiles, repeated calls at
-/// one size), and after each piece the pool keeps only the buffers that piece used, so it never
-/// holds more than one piece's working set; a call with other shapes empties it.
+/// 60 ms per 4K tile on an RTX 2070 SUPER, and wgpu zero-fills every new buffer. A piece takes the
+/// smallest free buffer big enough for each request, so tiles of different widths share one set,
+/// and after each piece the pool keeps only the buffers that piece used, so it never holds more
+/// than one piece's working set; a call whose largest piece has another shape empties it.
 /// GIGDENOISE_POOL=0 turns it off. The buffers stay allocated between calls until
 /// release_pool() is called.
 #[derive(Default)]
@@ -956,8 +969,11 @@ fn release_pool() {
 /// Set pooling for a call whose pieces have these shapes: (frames, height, width) of the input
 /// part, then of the kept part.
 fn pool_begin(shapes: &[[usize; 6]]) {
-    let same = shapes.first().filter(|f| shapes.iter().all(|s| s == *f)).copied();
-    let key = same.filter(|_| std::env::var("GIGDENOISE_POOL").map(|v| v != "0").unwrap_or(true));
+    // Every piece draws on the pool (Gpu::empty takes the smallest big-enough buffer), whatever
+    // its shape; the largest piece's shape is the key, and a call whose largest piece is a
+    // different shape starts from an empty pool, so it never holds buffers sized for other work.
+    let largest = shapes.iter().max_by_key(|s| s.iter().product::<usize>()).copied();
+    let key = largest.filter(|_| std::env::var("GIGDENOISE_POOL").map(|v| v != "0").unwrap_or(true));
     POOL.with(|p| {
         let mut p = p.borrow_mut();
         if p.key != key { p.free.clear(); }

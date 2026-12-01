@@ -535,3 +535,52 @@ The 4K figure in the same run, 0.0126, came with the Rust CPU version also 25 % 
 fifth session's run, so the Mac was hot; `climb.py` gives 0.0107 at 4K (about 11.3 frames a second).
 Remaining time at 1080p (`profile.py`, which overstates the short passes): search 39 %, averaging
 26 %, blurs 14 %, forward transform 12 %, final mix 6 %.
+
+### After merging the clip tool and batch-sized buffers (same M1 Pro, 2026-12-01)
+
+Merged up to `1d867a3` (correctness audit, batch-sized buffers, Nvidia defaults borrowed from Metal,
+clip tool). Plugged in, Low Power Mode off; previous build (`c8383e9`) and new build timed
+alternately with `climb.py`, three pairs.
+
+| build | 1080p | 4K |
+|---|---|---|
+| `c8383e9` | 0.0074 | 0.0102-0.0144 |
+| `1d867a3` as merged | 0.0098-0.0099 | 0.0072-0.0074 |
+| `1d867a3` + two frames a batch up to 4 MP on Metal | 0.0071-0.0073 | 0.0071-0.0072 |
+
+- **4K:** the batch-sized buffers let a 13-frame 4K clip fit one tile in the 4 GB budget (it took
+  three column tiles before), so 4K went from about 10 to about 17 frames a second. Output differs
+  from before by up to 0.024 at 4K (tile seams gone); the quality guard passes.
+- **1080p got 33 % slower with one frame a batch.** Each batch now reuses the same per-batch buffers,
+  and on Metal the batches then stop overlapping: 1080p went from 196 to 260 ms per 13 frames
+  (`GIGDENOISE_DBG=1`, all of it GPU time). `GIGDENOISE_BATCH_FRAMES` 2, 3, 4, 7 and 13 all gave
+  195-197 ms. By frame size, one frame a batch against two: 720p 120 / 91 ms, 1440p 463 / 342,
+  3200x1800 535 / 531, 4K 765 / 768. So Metal now batches two frames when the piece is at most 4
+  million pixels (`batch2_px` in `gpu/src/lib.rs`), and `_gpu_plan` budgets the second frame's
+  buffers by the same rule. Other platforms are unchanged. 1080p output is bit-identical to `c8383e9`.
+- **Audit's search fix on Metal:** Metal's search (one-pass neighbour sums with no tried-vector list)
+  matches the plain search exactly at `search_range` 4, 5 and 8 on scenes B and C, before and after
+  the fix, so the bug didn't show up in these scenes and the fix changes nothing here.
+- `tests/test_denoise_clip.py` passes (chunked output identical to a whole-clip run; 1080p test clip
+  at 23 fps through the tool including x265 decode). Homebrew's ffmpeg had to be upgraded first (8.0
+  to 9.1): an x265 update had removed the library it was linked against. ffmpeg here has
+  `prores_videotoolbox`.
+- **Clip tool on real 4K footage** (`denoise_clip.py ... --seconds 20 --timing`, ProRes 422 LT through
+  `prores_videotoolbox`): 4.7 fps on `A_0005C022` (a Canon 4K 10-bit 4:2:2 clip in Documents) and
+  5.0-5.6 fps on the Foule Live Session's `V_0010C003` (60 s in), against the PC's guess of 8-10.
+  GPU-bound (decode wait about 1.5 s of 90). Each 4K call is 36 frames in for 24 out, and with the 4
+  GB budget that needs three column tiles, so each output frame costs about 1.5 x 1.15 times the
+  `climb.py` work. A 10-second synthetic 4K clip gave 6.0-6.2 fps.
+- **Pool for tiles of different widths:** the three column tiles have different widths (edge tiles
+  one margin, the middle one two), so the pool was off and every tile allocated and zero-filled
+  about 2.7 GB of fresh buffers. `Gpu::empty` now takes the smallest free buffer that is big enough
+  and at most a quarter bigger, keyed by the call's largest piece (a version without the quarter cap
+  held 4.8 GB and was slower). Tiles went from 1.2-1.7 s to 0.9-1.0 s in a short `GIGDENOISE_DBG`
+  run, but a 20-second run only from 5.0 to 5.2-5.6 fps. Output bit-identical to `GIGDENOISE_POOL=0`
+  (raw output compared byte for byte).
+- **Memory is the likely limit for the tool on a 16 GB Mac.** The tool's own buffers are four of 36
+  4K frames of 16-bit 4:2:2 (about 4.8 GB), on top of the GPU's 3-4 GB, and macOS had 11 GB in swap
+  during these runs (with Chrome and other apps open). An 8 GB GPU budget was faster on the synthetic
+  clip (7.1 against 6.2 fps, two symmetric tiles) but slower on the real one (4.7 against 5.6).
+  Worth trying next: output buffers of k frames instead of k + 2*TR (saves about 0.8 GB at 4K),
+  importing the YUV input zero-copy like the RGB path, and a smaller k at 4K so one tile fits.

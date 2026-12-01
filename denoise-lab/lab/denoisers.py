@@ -371,7 +371,7 @@ DENOISERS["round8"] = (with_axis("grey", "rust_blend"), ROUND8_PARAMS)
 
 # --- GPU implementation (gpu/, built with `maturin develop --release`) ---------
 
-def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb, keep=None, plane_bytes=16):
+def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb, keep=None, plane_bytes=16, batch2_px=0):
     """Tiles and frame windows for gpu_blend: the split that processes the fewest pixels in all
     (tile margins and each window's tr frames of context each side are extra work), with a
     window's working set inside mem_mb and its largest buffer (the colour planes, plane_bytes per
@@ -381,7 +381,8 @@ def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb, keep=None, plane_
     Working set: about 22 bytes per pixel per frame stay for every frame of a window (colour
     planes 12, or 16 on Metal; brightness 4; pyramid, packed brightness and motion vectors about 6),
     planned as 32; the averaging, blurs and output work one frame at a time in buffers of about 60
-    bytes per pixel, planned as 64 once."""
+    bytes per pixel, planned as 64 once, or twice for frames of up to batch2_px pixels, which go two
+    a batch (Metal: 4 million; see batch2_px in gpu/src/lib.rs)."""
     k0, k1 = keep if keep is not None else (0, t_len)
     need = min(k1 + tr, t_len) - max(k0 - tr, 0)   # frames one window over the whole kept range reads
     best = None
@@ -389,7 +390,8 @@ def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb, keep=None, plane_
         for nx in range(1, 9):
             th_, tw_ = -(-h // ny), -(-w // nx)
             px = (th_ + (2 * margin if ny > 1 else 0)) * (tw_ + (2 * margin if nx > 1 else 0))
-            frames_fit = int(min((mem_mb * 2 ** 20 - 64 * px) / (32 * px), max_binding_mb * 2 ** 20 / (plane_bytes * px)))
+            once = 64 * px * (2 if px <= batch2_px else 1)
+            frames_fit = int(min((mem_mb * 2 ** 20 - once) / (32 * px), max_binding_mb * 2 ** 20 / (plane_bytes * px)))
             if frames_fit < min(need, 2 * tr + 1):
                 continue
             span = k1 - k0 if frames_fit >= need else frames_fit - 2 * tr
@@ -464,7 +466,8 @@ def _gpu_tiles(t_len, h, w, tr, margin, mem_mb, keep, align=1):
     import os
     px16 = os.environ.get("GIGDENOISE_DEGRAIN", "px" if "(Metal)" in gigdenoise_gpu.adapter() else "") == "px"
     tiles_y, tiles_x, span = _gpu_plan(t_len, h, w, tr, margin, mem_mb, gigdenoise_gpu.max_binding() / 2 ** 20, (k0, k1),
-                                       plane_bytes=16 if px16 else 12)
+                                       plane_bytes=16 if px16 else 12,
+                                       batch2_px=4_000_000 if "(Metal)" in gigdenoise_gpu.adapter() else 0)
     th_, tw_ = -(-h // tiles_y), -(-w // tiles_x)
     tw_ = -(-tw_ // align) * align
     margin = -(-margin // align) * align

@@ -196,3 +196,10 @@ session). Changes since the Mac last merged, all on this branch:
   batch-sized buffers, the audit's search fix and the YUV route changed Metal's speed (the PC's guess
   for the Mac is 8-10 fps at 4K in the tool). Free Resolve on the Mac opens the camera files directly,
   so there the tool is only for denoising.
+- **Done on the M1 Pro (2026-12-01):** merged and tested; see "After merging the clip tool and
+  batch-sized buffers" in `records/speed_log.md`. 4K went from about 10 to about 17 fps in
+  `climb.py` (one tile now fits). One frame a batch made 720p-1440p 26-35 % slower on Metal, so Metal
+  now batches two frames for pieces up to 4 MP: 1080p back to about 67 fps, output identical. The
+  audit's search fix changes nothing on Metal in the quality scenes. The clip test passes; real 4K
+  clips run at 4.7-5.6 fps in the tool, GPU-bound and probably short of memory. Tiles of different
+  widths now share pooled buffers (output identical, small gain).
