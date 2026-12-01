@@ -157,18 +157,42 @@ matters for integrated GPUs, so it is irrelevant on the 2070.
 - Speeds are in seconds per megapixel-frame. A 1080p frame is about 2.07 megapixels, so frames per
   second at 1080p is 0.482 divided by the figure.
 
-## Clip tool and batch-sized buffers (RTX 2070 SUPER session, 2026-12-01)
+## Latest from the RTX 2070 SUPER session (2026-12-01): read this first on the Mac
 
-- `denoise_clip.py` (usage in the main `README.md`) denoises camera clips into editing files:
-  DNxHR HQX on Windows, ProRes 422 HQ on macOS via `prores_videotoolbox`. It was built and tested
-  on the Windows PC (chunked output bit-identical to a whole-clip run, `tests/test_denoise_clip.py`).
-  The macOS ProRes path hasn't been run yet. To check it on the Mac: run `tests/test_denoise_clip.py`,
-  then denoise a short stretch of a real clip (`--start 60 --seconds 10`) and open the result in
-  Resolve next to the camera file.
-- The averaging, blur and output buffers are now batch-sized (`lt0`/`lo0` in Params; the planner
-  budgets 32 bytes per pixel-frame plus 64 once, and takes the planes' real size). This touched
-  `blur_win.wgsl`, `blur4.wgsl` and `degrain_px.wgsl`, which were checked on Vulkan through their
-  switches (bit-identical at 1080p) but not on Metal. At 4K the plan now needs fewer tiles, so the
-  output there changes slightly (tile seams gone).
-- The Mac's integer-SAD search and its blurs are now also the default on Nvidia (both faster there,
-  same quality); `degrain_px.wgsl` was slower on Nvidia, so it stays Metal-only.
+The user's goal has moved from benchmark speed to using the denoiser on real projects. A summary
+for Logan, a teammate, covering both machines in plain terms, is at
+https://claude.ai/artifact/J8c5KQkSW81kBWf7EVENqd (it has the M1 Pro's numbers up to its sixth
+session). Changes since the Mac last merged, all on this branch:
+
+- **Correctness audit** (an independent review of everything since `bab665e`; details in
+  `records/speed_log.md`, "Correctness audit"). Fixed: `nbr8`'s sums were used for a neighbour clamped
+  at ±128 once the tried-vector list was full (`search_range` >= 5 only; Metal's `NSEEN = 0` with
+  `NBR8 = true` hit it at any range, so check the Metal search after merging); the pool kept stale
+  sizes (`release_pool()` added); every process crashed at exit (device now leaked); one-frame clips
+  and `tr=0` panicked. Also: the memory budget now uses free VRAM where `VK_EXT_memory_budget` exists.
+- **Real footage:** checked on the Ann Lui gig's camera files (the tuning set's clips aren't on the
+  PC; equivalent items built with `lab/realset.py`): quality unchanged against `bab665e`, moving areas
+  visually identical. Section "Real-footage check" in the speed log.
+- **Batch-sized buffers:** strong, light, the blur temporaries, energy and the copied-out output hold
+  one batch, not every frame (`lt0`/`lo0` in Params; `_gpu_plan` budgets 32 bytes per pixel-frame plus
+  64 once and takes the planes' real size). About 80 -> 22 bytes per pixel-frame, so 4K fits one
+  tile. This touched `blur_win.wgsl`, `blur4.wgsl` and `degrain_px.wgsl`; they were checked on Vulkan
+  through their switches (bit-identical at 1080p) but **not on Metal**. At 4K the output changes
+  slightly (tile seams gone). It should help the Mac at 4K too: please measure.
+- **Borrowed from Metal:** the integer-SAD search and `blur_win`/`blur4` are now Nvidia's defaults too
+  (both faster there, same output or quality); `degrain_px.wgsl` was slower on Nvidia, so it stays
+  Metal-only. PC now: 0.0058 s/MP at 1080p (83 fps), 0.0063 at 4K (19 fps).
+- **Clip tool, `denoise_clip.py`** (usage in the main `README.md`): turns R50 V camera clips into
+  denoised editing files in C-Log3, with audio, frame rate and timecode. Default ProRes 422 LT (about
+  2.1 GB a minute of 4K against 5.0 for DNxHR HQX, chosen because the user is short of storage;
+  `--codec prores|prores-hq|dnxhr`). The camera's 10-bit 4:2:2 samples go to the GPU as they are
+  (`forward_yuv.wgsl`, `final_yuv.wgsl`, `gpu_blend_yuv`), so the CPU only decodes and encodes.
+  Chunked output is bit-identical to a whole-clip run (`tests/test_denoise_clip.py`). On the PC: 4K
+  about 13 fps; the user ran a full 5-minute gig clip and confirmed the ProRes LT file opens fine in
+  free Resolve 21.2 on Windows. On Windows it also replaces the transcode free Resolve needs there.
+- **For the Mac to do:** pull and rebuild; run `tests/test_denoise_clip.py`; time a real clip
+  (`python denoise_clip.py CLIP --start 60 --seconds 20 --timing`), which should use
+  `prores_videotoolbox`; open the result in Resolve next to the camera file. Then check whether the
+  batch-sized buffers, the audit's search fix and the YUV route changed Metal's speed (the PC's guess
+  for the Mac is 8-10 fps at 4K in the tool). Free Resolve on the Mac opens the camera files directly,
+  so there the tool is only for denoising.
