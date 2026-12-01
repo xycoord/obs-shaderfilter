@@ -272,6 +272,25 @@ against +6.705; real 4K windows 17.1-19.0 fps against 16.2-18.5. It is now the d
 as well as Metal (Intel still untried). Final `bench_laptop.py`: GPU 0.0062 at 1080p (78 frames a
 second) and 0.0069 at 4K (17.5), against Rust CPU 0.037 and 0.037.
 
+### Blurs (2026-12-01, RTX 2070 SUPER)
+
+`search_time.py --stage blur` (four one-axis passes per frame) and `--stage hp2`, 1080p:
+
+| Change | Blurs + hp2, 1080p | 4K blurs | Result |
+|---|---|---|---|
+| start | 17.8 + 1.7 ms | 65 ms | |
+| each 16x16 workgroup loads its strip (16 lines plus the radius each side) into workgroup memory once; taps summed from it in the same order | 12.7 + 1.7 | 42.5 | kept, identical output |
+| (light - blurred)^2 formed while loading the third blur, so the hp2 pass is gone | 12.4 | | kept, identical output |
+
+### Where a real file's time would go (2026-12-01, this PC, 4K 10-bit 4:2:2 HEVC from the R50 V)
+
+ffmpeg on 240 frames of C029: CPU decode 58 fps (62 with the lab's conversion to 16-bit RGB);
+the 2070 SUPER can't decode 4:2:2 HEVC (ffmpeg fell back to the CPU); ProRes 422 HQ encode on the
+CPU 17.5 fps; 10-bit HEVC encode on NVENC 53 fps (4:2:0 only). The lab's numpy colour conversions
+take 1.8 s per 4K frame into DWG/DI and 1.6 s back to C-Log3 (one thread), so a file tool must do
+them on the GPU. The GPU denoise itself is about 17.5 fps at 4K; real time at 23.976 fps needs
+0.0050 s/MP, about 1.4x faster than now.
+
 ### Real-footage check (2026-12-01, RTX 2070 SUPER)
 
 The tuning set's real clips aren't on this PC, so equivalent items were built with
