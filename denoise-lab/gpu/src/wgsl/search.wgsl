@@ -117,6 +117,101 @@ fn sad(cur: u32, rf: u32, ox: i32, oy: i32, dx: i32, dy: i32, best: f32) -> f32 
     return s / bb;
 }
 
+// ---- The 8 neighbours of a vector in one pass (16x16 blocks) ----
+// The diamond steps score the 4 neighbours of the best vector so far and the polish the 4
+// diagonal ones; their reference blocks overlap almost entirely. nbr8 reads the 18 reference rows
+// once and keeps 8 sums, each added up in the same order as sad() does, so the values equal
+// sad()'s full sums. (sad() may stop early with a partial sum that is already >= best; a full sum
+// is too, so every comparison comes out the same.)
+
+// One row's SAD added in sad()'s order.
+fn acc_row(s: f32, c: vec4<u32>, r: vec4<u32>) -> f32 {
+    var t = s;
+    let d0 = abs(unpack4x8unorm(c.x) - unpack4x8unorm(r.x));
+    let d1 = abs(unpack4x8unorm(c.y) - unpack4x8unorm(r.y));
+    let d2 = abs(unpack4x8unorm(c.z) - unpack4x8unorm(r.z));
+    let d3 = abs(unpack4x8unorm(c.w) - unpack4x8unorm(r.w));
+    t += (d0.x + d0.y) + (d0.z + d0.w);
+    t += (d1.x + d1.y) + (d1.z + d1.w);
+    t += (d2.x + d2.y) + (d2.z + d2.w);
+    t += (d3.x + d3.y) + (d3.z + d3.w);
+    return t;
+}
+
+// Four words of pixels starting t bytes (0..5) into the six words w0..w5 (w = w0..w3, v = w4, w5).
+fn align4(w: vec4<u32>, v: vec2<u32>, t: u32) -> vec4<u32> {
+    let a = select(w, vec4(w.y, w.z, w.w, v.x), t >= 4u);
+    let b = select(vec4(w.y, w.z, w.w, v.x), vec4(w.z, w.w, v.x, v.y), t >= 4u);
+    let sh = (t & 3u) * 8u;
+    return select((a >> vec4(sh)) | (b << vec4(32u - sh)), a, sh == 0u);
+}
+
+fn cur_row(cur: u32, ox: i32, oy: i32, j: i32) -> vec4<u32> {
+    if (CUR_TILE) {
+        let i = u32(oy + j - tile_y0) * TW + u32(ox - tile_x0) / 4u;
+        return vec4(tile[i], tile[i + 1u], tile[i + 2u], tile[i + 3u]);
+    }
+    let i = lum_at(cur, (ox + LPAD) / 4 - LPADW, oy + j);
+    return vec4(lum[i], lum[i + 1u], lum[i + 2u], lum[i + 3u]);
+}
+
+// True if all 8 neighbours of c (and the six-word reads) lie inside the padded level.
+fn nbr_fast(ox: i32, oy: i32, c: vec2<i32>) -> bool {
+    let rx = ox + c.x; let ry = oy + c.y;
+    return P.bsl == 16u && (ox & 3) == 0 && min(min(ox, rx - 1), min(oy, ry - 1)) >= -LPAD
+        && max(ox + 20, rx + 24) <= 4 * i32((P.wl + 3u) / 4u) + LPAD && max(oy, ry + 1) + 16 <= i32(P.hl) + LPAD;
+}
+
+// Full SADs of the neighbours of c: .a in the diamond order (1,0), (-1,0), (0,1), (0,-1);
+// .b in the diagonal order (1,1), (-1,-1), (1,-1), (-1,1).
+struct Nbr { a: vec4<f32>, b: vec4<f32> };
+fn nbr8(cur: u32, rf: u32, ox: i32, oy: i32, c: vec2<i32>) -> Nbr {
+    let rx = ox + c.x; let ry = oy + c.y;
+    let s0 = u32((rx - 1) & 3);                       // bytes into the first word for dx = -1
+    var ri = lum_at(rf, (rx - 1 + LPAD) / 4 - LPADW, ry - 1);
+    let w4 = lum_w4p();
+    var a = vec4(0.0); var b = vec4(0.0);
+    var cm = vec4(0u);                                // current row rr - 1
+    var c0 = cur_row(cur, ox, oy, 0);                 // current row rr (rr >= 0)
+    for (var rr = -1; rr <= 16; rr++) {
+        let w = vec4(lum[ri], lum[ri + 1u], lum[ri + 2u], lum[ri + 3u]);
+        let v = vec2(lum[ri + 4u], lum[ri + 5u]);
+        let L = align4(w, v, s0); let M = align4(w, v, s0 + 1u); let R = align4(w, v, s0 + 2u);
+        var cp = vec4(0u);                            // current row rr + 1
+        if (rr + 1 <= 15) { cp = cur_row(cur, ox, oy, rr + 1); }
+        // current row rr + 1 against this reference row: dy = -1
+        if (rr <= 14) {
+            a.w = acc_row(a.w, cp, M);                // (0, -1)
+            if (NBR_DIAG) {
+                b.z = acc_row(b.z, cp, R);            // (1, -1)
+                b.y = acc_row(b.y, cp, L);            // (-1, -1)
+            }
+        }
+        // current row rr: dy = 0
+        if (rr >= 0 && rr <= 15) {
+            a.x = acc_row(a.x, c0, R);                // (1, 0)
+            a.y = acc_row(a.y, c0, L);                // (-1, 0)
+        }
+        // current row rr - 1: dy = +1
+        if (rr >= 1) {
+            a.z = acc_row(a.z, cm, M);                // (0, 1)
+            if (NBR_DIAG) {
+                b.x = acc_row(b.x, cm, R);            // (1, 1)
+                b.w = acc_row(b.w, cm, L);            // (-1, 1)
+            }
+        }
+        if (rr >= 0) { cm = c0; }
+        c0 = cp;
+        ri += w4;
+    }
+    return Nbr(a * 102.0 / 256.0, b * 102.0 / 256.0);  // as sad(): s * 102 / bb
+}
+
+// NBR8: the diamond steps score their 4 neighbours in one nbr8 pass (8-9 % faster full-resolution
+// search on an RTX 2070 SUPER, identical output). NBR_DIAG: the pass also keeps the 4 diagonal
+// sums for the polish; that was 17 % slower (twice the arithmetic, no early exit), so it is off.
+const NBR8: bool = true;
+const NBR_DIAG: bool = false;
 const NSEEN: u32 = 16u;
 var<private> seen: array<vec2<i32>, 16>;
 var<private> nseen: u32 = 0u;
@@ -170,22 +265,35 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
     }
     let dia = array<vec2<i32>, 4>(vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1));
     let diag = array<vec2<i32>, 4>(vec2(1, 1), vec2(-1, -1), vec2(1, -1), vec2(-1, 1));
+    // Neighbour sums from nbr8 for the centre nb_c, when nb_ok. A clamped neighbour equals the
+    // centre, which was seen, so only unclamped ones are ever looked up.
+    var nb: Nbr; var nb_c = vec2(0, 0); var nb_ok = false;
     for (var it = 0u; it < P.range; it++) {
         let centre = best;
         var improved = false;
+        nb_ok = NBR8 && nbr_fast(ox, oy, centre);
+        if (nb_ok) { nb = nbr8(cur, rf, ox, oy, centre); nb_c = centre; }
         for (var k = 0u; k < 4u; k++) {
             let c = clamp(centre + dia[k], vec2(-lim), vec2(lim));
             if (was_seen(c)) { continue; }
-            let s = sad(cur, rf, ox, oy, c.x, c.y, best_s);
+            var s: f32;
+            if (nb_ok) { s = nb.a[k]; } else { s = sad(cur, rf, ox, oy, c.x, c.y, best_s); }
             if (s < best_s) { best_s = s; best = c; improved = true; }
         }
         if (!improved) { break; }
     }
     let centre = best;
+    if (!NBR_DIAG) {
+        nb_ok = false;
+    } else if (!(nb_ok && all(nb_c == centre))) {
+        nb_ok = NBR8 && nbr_fast(ox, oy, centre);
+        if (nb_ok) { nb = nbr8(cur, rf, ox, oy, centre); }
+    }
     for (var k = 0u; k < 4u; k++) {
         let c = clamp(centre + diag[k], vec2(-lim), vec2(lim));
         if (was_seen(c)) { continue; }
-        let s = sad(cur, rf, ox, oy, c.x, c.y, best_s);
+        var s: f32;
+        if (nb_ok) { s = nb.b[k]; } else { s = sad(cur, rf, ox, oy, c.x, c.y, best_s); }
         if (s < best_s) { best_s = s; best = c; }
     }
     let o = pi * P.nbxl * P.nbyl + by * P.nbxl + bx;
