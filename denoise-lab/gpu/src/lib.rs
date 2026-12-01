@@ -169,7 +169,8 @@ impl Gpu {
             && info.backend == wgpu::Backend::Metal
             && std::env::var_os("GIGDENOISE_IMPORT").is_none_or(|v| v != "0");
         // Averaging: degrain_px.wgsl, with the planes stored a pixel at a time, on Metal (2.5x
-        // faster than degrain.wgsl on an M1 Pro); degrain.wgsl elsewhere. GIGDENOISE_DEGRAIN=px/once
+        // faster than degrain.wgsl on an M1 Pro); degrain.wgsl elsewhere (on an RTX 2070 SUPER
+        // degrain_px was 41 ms against 31, and its forward pass 6.6 against 5.1). GIGDENOISE_DEGRAIN=px/once
         // overrides.
         let planes_px = std::env::var("GIGDENOISE_DEGRAIN").map(|v| v == "px").unwrap_or(info.backend == wgpu::Backend::Metal);
         let mut pipes = std::collections::HashMap::new();
@@ -208,9 +209,10 @@ impl Gpu {
             let cur_tile = std::env::var("GIGDENOISE_SEARCH_TILE").map(|v| v == "1").unwrap_or(nv);
             // Integer SADs on the packed bytes and reference rows read in pairs of words (see
             // search.wgsl), and with them the one-pass neighbour sums back on: search 50 % faster
-            // on an M1 Pro, untried elsewhere, so Metal only.
+            // on an M1 Pro and 15 % on an RTX 2070 SUPER (47 -> 40 ms at 1080p; whole run 3-9 %,
+            // quality and real-footage gain unchanged); untried on Intel, so Metal and Nvidia only.
             // GIGDENOISE_SEARCH_INT=0/1 overrides.
-            let search_int = std::env::var("GIGDENOISE_SEARCH_INT").map(|v| v == "1").unwrap_or(info.backend == wgpu::Backend::Metal);
+            let search_int = std::env::var("GIGDENOISE_SEARCH_INT").map(|v| v == "1").unwrap_or(info.backend == wgpu::Backend::Metal || nv);
             let desc = wgpu::ShaderModuleDescriptor {
                 label: Some(name),
                 source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}")
