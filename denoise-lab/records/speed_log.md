@@ -301,3 +301,10 @@ defaults stay. The Metal-only averaging choice was not re-checked after this mer
   idle, and peak memory is 5.6 GB of 16. A 6 or 8 GB working set was no faster than 4 GB at 4K now.
 
 Result: about 0.0195 at 1080p (25 frames a second) and 0.022-0.024 at 4K (4.4 frames a second).
+
+### After merging the RTX 2070 SUPER copy and buffer-reuse work (same M1 Pro)
+
+Buffer reuse carries over: 1080p 0.0192 without it (`GIGDENOISE_POOL=0`) against 0.0178 with it, 7 %
+faster, identical output. 4K is unchanged at about 0.023, within its noise. The threaded read-back does
+nothing here, because Metal writes the results straight into numpy. Current figures: about 0.018 at
+1080p (27 frames a second) and 0.021-0.023 at 4K (about 4.4).
