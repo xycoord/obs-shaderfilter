@@ -239,6 +239,29 @@ Still open: the memory budget is 3/4 of the card's memory, not of what is free, 
 holding VRAM can push a run into shared memory.
 Default output is bit-identical to before the fixes, and speed is unchanged.
 
+### Real-footage check (2026-12-01, RTX 2070 SUPER)
+
+The tuning set's real clips aren't on this PC, so equivalent items were built with
+`lab/realset.py` from the original camera files of the same gig (Ann Lui, C028-C032; 10 items, two
+per clip, into the git-ignored `testset/pc_annlui/real`), plus three 13-frame 4K windows from the
+middle of performances (C029 at 90 s, C031 at 30 s, C032 at 120 s; 36-40 % of each frame moving).
+The GPU code from before these sessions (`bab665e`, run with the same 5991 MB budget so tiling
+matches) was built from a worktree for comparison.
+
+| | real gain, static areas (mean of 10) | 4K speed on the motion windows |
+|---|---|---|
+| GPU before (`bab665e`) | +6.705 dB | 4.8-5.3 fps |
+| GPU now (`23c6325`) | +6.705 dB (each item within 0.04 dB) | 16.2-18.5 fps |
+| Rust CPU | +6.598 dB | 3.3-3.4 fps |
+
+In moving areas the new and old GPU output agree to 60-62 dB PSNR (63-64 dB over the whole frame),
+against about 46 dB between either and the CPU version. Fewer than 0.07 % of pixels differ by more
+than 0.01, in spots of at most about 30 pixels; the largest differences (0.025-0.028) are at the
+frame edges, in near-black areas, where the edge padding changes the order of the sums and a block
+occasionally picks another vector. Side-by-side crops of the worst spots show no visible
+difference. The C030 items have little static area (3-9 %), so their gains are less reliable.
+
+
 ## GPU speed climb on an M1 Pro MacBook (16 GB, Metal, plugged in, Low Power Mode off)
 
 Seconds per megapixel-frame from `gpu_climb/climb.py` (median of 5 runs at 1080p, 3 at 4K). Quality
