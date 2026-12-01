@@ -12,6 +12,8 @@ use pyo3::prelude::*;
 use wgpu::util::DeviceExt;
 
 const COMMON: &str = include_str!("wgsl/common.wgsl");
+/// Edge padding of the search's 8-bit brightness levels, in pixels; must match LPAD in common.wgsl.
+const LUM_PAD: u32 = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
@@ -234,7 +236,9 @@ impl Gpu {
             self.queue.submit([e.finish()]);
             self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             let dt = t0.elapsed().as_secs_f64();
-            PROFILE.with(|m| *m.borrow_mut().entry(name.to_string()).or_insert(0.0) += dt);
+            // The search is split by pyramid level (its width), since the levels cost very differently.
+            let key = if name == "search" { format!("search_w{}", p.wl) } else { name.to_string() };
+            PROFILE.with(|m| *m.borrow_mut().entry(key).or_insert(0.0) += dt);
         }
     }
 
@@ -492,11 +496,13 @@ pub fn run(
     let mut finest: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)> = None;
     for l in (0..levels.len()).rev() {
         let (wl, hl, ref lum32) = levels[l];
-        let lum = &gpu.empty((((wl + 3) / 4) * hl * t) as usize);
+        // 8-bit brightness with LUM_PAD pixels of repeated edge on every side (see common.wgsl)
+        let (w4p, hp) = ((wl + 3) / 4 + 2 * LUM_PAD / 4, hl + 2 * LUM_PAD);
+        let lum = &gpu.empty((w4p * hp * t) as usize);
         {
             let mut p = base;
             p.wl = wl; p.hl = hl;
-            gpu.dispatch(&mut enc, "pack", &p, &[lum32, lum], (wl + 3) / 4, hl, t);
+            gpu.dispatch(&mut enc, "pack", &p, &[lum32, lum], w4p, hp, t);
         }
         let (bsl, offl) = if l == 0 { (16u32, 8u32) } else { (8, 0) };
         let (nbxl, nbyl) = if l == 0 { (nbx, nby) } else { ((wl + 7) / 8, (hl + 7) / 8) };

@@ -27,8 +27,7 @@ var<private> tile_y0: i32;
 fn px(f: u32, x: i32, y: i32) -> f32 {
     let cx = clamp(x, 0, i32(P.wl) - 1);
     let cy = clamp(y, 0, i32(P.hl) - 1);
-    let w4 = (P.wl + 3u) / 4u;
-    let v = unpack4x8unorm(lum[(f * P.hl + u32(cy)) * w4 + u32(cx) / 4u]);
+    let v = unpack4x8unorm(lum[lum_at(f, cx / 4, cy)]);
     return v[u32(cx) & 3u] * 102.0;
 }
 
@@ -40,17 +39,18 @@ fn sad(cur: u32, rf: u32, ox: i32, oy: i32, dx: i32, dy: i32, best: f32) -> f32 
     let b = i32(P.bsl);
     let bb = f32(b * b);
     let wl = i32(P.wl); let hl = i32(P.hl);
-    // Fast path when both blocks (and the reference's extra word) lie inside the level: whole
-    // words, no clamping. The current block starts on a word; a reference starting `sh` bytes
-    // into a word takes each four pixels from two neighbouring words.
-    let w4 = (P.wl + 3u) / 4u;
+    // Fast path when both blocks (and the reference's extra word) lie inside the padded level:
+    // whole words, no clamping, since the padding holds the clamped values. The current block
+    // starts on a word; a reference starting `sh` bytes into a word takes each four pixels from
+    // two neighbouring words.
+    let w4 = lum_w4p();
     let rx = ox + dx;
-    if ((ox & 3) == 0 && min(min(ox, rx), min(oy, oy + dy)) >= 0 && max(ox, rx) + b + 4 <= wl
-        && max(oy, oy + dy) + b <= hl) {
+    if ((ox & 3) == 0 && min(min(ox, rx), min(oy, oy + dy)) >= -LPAD
+        && max(ox, rx) + b + 4 <= 4 * i32((P.wl + 3u) / 4u) + LPAD && max(oy, oy + dy) + b <= hl + LPAD) {
         let sh = u32(rx & 3) * 8u;
-        var ci = select((cur * P.hl + u32(oy)) * w4 + u32(ox) / 4u, u32(oy - tile_y0) * TW + u32(ox - tile_x0) / 4u, CUR_TILE);
+        var ci = select(lum_at(cur, (ox + LPAD) / 4 - LPADW, oy), u32(oy - tile_y0) * TW + u32(ox - tile_x0) / 4u, CUR_TILE);
         let cstep = select(w4, TW, CUR_TILE);
-        var ri = (rf * P.hl + u32(oy + dy)) * w4 + u32(rx) / 4u;
+        var ri = lum_at(rf, (rx + LPAD) / 4 - LPADW, oy + dy);
         let nw = u32(b) / 4u;
         for (var j = 0; j < b; j++) {
             var prev = lum[ri];
@@ -77,8 +77,8 @@ fn sad(cur: u32, rf: u32, ox: i32, oy: i32, dx: i32, dy: i32, best: f32) -> f32 
     return s / bb;
 }
 
-const NSEEN: u32 = 32u;
-var<private> seen: array<vec2<i32>, 32>;
+const NSEEN: u32 = 16u;
+var<private> seen: array<vec2<i32>, 16>;
 var<private> nseen: u32 = 0u;
 
 // True if v was scored already (its SAD can't beat best_s, so scoring it again changes nothing).
@@ -100,9 +100,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
     if (CUR_TILE) {
         let w4 = i32((P.wl + 3u) / 4u);
         for (var i = li; i < TW * TH; i += WX * WY) {
-            let gy = clamp(tile_y0 + i32(i / TW), 0, i32(P.hl) - 1);
-            let gx = clamp(tile_x0 / 4 + i32(i % TW), 0, w4 - 1);
-            tile[i] = lum[(cur * P.hl + u32(gy)) * u32(w4) + u32(gx)];
+            // clamped into the padded level, whose border repeats the edge pixels
+            let gy = clamp(tile_y0 + i32(i / TW), -LPAD, i32(P.hl) + LPAD - 1);
+            let gx = clamp((tile_x0 + LPAD) / 4 - LPADW + i32(i % TW), -LPADW, w4 + LPADW - 1);
+            tile[i] = lum[lum_at(cur, gx, gy)];
         }
         workgroupBarrier();
     }
