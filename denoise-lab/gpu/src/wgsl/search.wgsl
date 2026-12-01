@@ -75,6 +75,23 @@ fn sad(cur: u32, rf: u32, ox: i32, oy: i32, dx: i32, dy: i32, best: f32) -> f32 
             }
             return s * 102.0 / bb;
         }
+        if (b == 8) {
+            // Coarser levels' 8x8 blocks: 2 words a row (3 for the reference).
+            for (var j = 0; j < 8; j++) {
+                let r0 = lum[ri]; let r1 = lum[ri + 1u]; let r2 = lum[ri + 2u];
+                var c: vec2<u32>;
+                if (CUR_TILE) { c = vec2(tile[ci], tile[ci + 1u]); } else { c = vec2(lum[ci], lum[ci + 1u]); }
+                var r = vec2(r0, r1);
+                if (sh != 0u) { r = (r >> vec2(sh)) | (vec2(r1, r2) << vec2(32u - sh)); }
+                let d0 = abs(unpack4x8unorm(c.x) - unpack4x8unorm(r.x));
+                let d1 = abs(unpack4x8unorm(c.y) - unpack4x8unorm(r.y));
+                s += (d0.x + d0.y) + (d0.z + d0.w);
+                s += (d1.x + d1.y) + (d1.z + d1.w);
+                if (s * 102.0 / bb >= best) { return s * 102.0 / bb; }
+                ci += cstep; ri += w4;
+            }
+            return s * 102.0 / bb;
+        }
         for (var j = 0; j < b; j++) {
             var prev = lum[ri];
             for (var k = 0u; k < nw; k++) {
