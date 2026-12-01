@@ -6,7 +6,7 @@
 //! parallel, so predictors come only from the coarser level (no left/top neighbours).
 
 use bytemuck::{Pod, Zeroable};
-use numpy::ndarray::{s, ArrayView4, ArrayViewMut4};
+use numpy::ndarray::{s, ArrayView3, ArrayView4, ArrayViewMut3, ArrayViewMut4};
 use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4, PyReadwriteArray3, PyReadwriteArray4};
 use pyo3::prelude::*;
 use wgpu::util::DeviceExt;
@@ -197,6 +197,8 @@ impl Gpu {
             ("blur", if blur_win { include_str!("wgsl/blur_win.wgsl") } else { include_str!("wgsl/blur.wgsl") }),
             ("hp2", include_str!("wgsl/hp2.wgsl")),
             ("final", include_str!("wgsl/final.wgsl")),
+            ("forward_yuv", include_str!("wgsl/forward_yuv.wgsl")),
+            ("final_yuv", include_str!("wgsl/final_yuv.wgsl")),
             ("blur4x", include_str!("wgsl/blur4.wgsl")),
             ("blur4y", include_str!("wgsl/blur4.wgsl")),
         ].into_iter().filter(|(name, _)| !name.starts_with("blur4") || blur_win) {
@@ -450,6 +452,26 @@ impl Gpu {
         Some((buf, ((ptr as usize - start) / 4) as u32))
     }
 
+    /// Copy frame `f` of 10-bit 4:2:2 planes (y [T][H][W], u and v [T][H][W/2], u16, rows contiguous)
+    /// into `buf` as forward_yuv.wgsl reads it: Y rows, then U rows, then V rows, packed.
+    fn write_yuv_frame(&self, buf: &wgpu::Buffer, y: &ArrayView3<u16>, u: &ArrayView3<u16>, v: &ArrayView3<u16>, f: usize) {
+        let (_, h, w) = y.dim();
+        let w2 = u.dim().2;
+        let bytes = 2 * (h * w + 2 * h * w2);
+        let mut map = self.queue.write_buffer_with(buf, 0, std::num::NonZeroU64::new(bytes.next_multiple_of(4) as u64).unwrap())
+            .expect("write_buffer_with");
+        let mut off = 0;
+        for (plane, n) in [(y, w), (u, w2), (v, w2)] {
+            for r in 0..h {
+                let row = plane.slice(s![f, r, ..]);
+                let tmp: Vec<u16>;
+                let sl = match row.as_slice() { Some(sl) => sl, None => { tmp = row.iter().cloned().collect(); &tmp[..] } };
+                map.slice(off..off + 2 * n).copy_from_slice(bytemuck::cast_slice(sl));
+                off += 2 * n;
+            }
+        }
+    }
+
     /// Copy frames a..b of a (possibly strided) [T][H][W][3] view into `buf`, compactly, starting at
     /// its frame `at`. The copy reaches the GPU at the next submission.
     fn write_frames(&self, buf: &wgpu::Buffer, v: &ArrayView4<f32>, a: usize, b: usize, at: usize) {
@@ -537,17 +559,26 @@ impl Whole {
     }
 }
 
+/// What run() reads and writes for one piece: float RGB [T][H][W][3] (the lab's frames, possibly
+/// used in place), or 10-bit 4:2:2 Y'CbCr planes in u16, Y [T][H][W] and U, V [T][H][W/2] (camera
+/// files in, editing codecs out), converted on the GPU so a quarter as many bytes cross the bus.
+pub enum Io<'a, 'b> {
+    Rgb { input: ArrayView4<'a, f32>, out: &'b mut ArrayViewMut4<'a, f32>, in_whole: Option<&'b Whole>, out_whole: Option<&'b Whole> },
+    Yuv { y: ArrayView3<'a, u16>, u: ArrayView3<'a, u16>, v: ArrayView3<'a, u16>,
+          oy: ArrayViewMut3<'a, u16>, ou: ArrayViewMut3<'a, u16>, ov: ArrayViewMut3<'a, u16>, full_range: bool },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
-    gpu: &Gpu, input: ArrayView4<f32>, out: &mut ArrayViewMut4<f32>, crop: (usize, usize, usize),
-    in_whole: Option<&Whole>, out_whole: Option<&Whole>,
+    gpu: &Gpu, mut io: Io<'_, '_>, crop: (usize, usize, usize),
     fwd_tab: &[f32], fwd_lo: f32, fwd_step: f32, mat: &[f32], imat: &[f32],
     inv_tab: &[f32], inv_lo: [f32; 3], inv_step: [f32; 3],
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32,
     hp_sigma: f32, energy_sigma: f32, range: u32, clog3_io: bool,
 ) {
     let t_start = std::time::Instant::now();
-    let (t_len, h, w, _) = input.dim();
+    let yuv = matches!(io, Io::Yuv { .. });
+    let (t_len, h, w) = match &io { Io::Rgb { input, .. } => { let d = input.dim(); (d.0, d.1, d.2) } Io::Yuv { y, .. } => y.dim() };
     let (t, hh, ww) = (t_len as u32, h as u32, w as u32);
     let nbx = (ww + 8) / 8 + 1;
     let nby = (hh + 8) / 8 + 1;
@@ -582,17 +613,26 @@ pub fn run(
     };
     let prof = std::env::var_os("GIGDENOISE_PROFILE").is_some();
     // Input: use the numpy memory in place if the driver allows, else copy it in.
-    let in_import = match in_whole {
-        Some(wh) => Some(wh.at(input.as_ptr() as usize)),
-        None => view_span(input.strides(), input.dim()).and_then(|len| unsafe { gpu.import(input.as_ptr() as *const u8, len) }),
+    let in_whole_given = matches!(&io, Io::Rgb { in_whole: Some(_), .. });
+    let in_import = match &io {
+        Io::Rgb { input, in_whole, .. } => match in_whole {
+            Some(wh) => Some(wh.at(input.as_ptr() as usize)),
+            None => view_span(input.strides(), input.dim()).and_then(|len| unsafe { gpu.import(input.as_ptr() as *const u8, len) }),
+        },
+        Io::Yuv { .. } => None,
     };
-    let b_in = match &in_import {
-        Some((buf, off)) => {
+    let b_in = match (&in_import, &io) {
+        (Some((buf, off)), Io::Rgb { input, .. }) => {
             let st = input.strides();
             (base.in_off, base.in_st, base.in_sy, base.in_sx) = (*off, st[0] as u32, st[1] as u32, st[2] as u32);
             buf.clone()
         }
-        None => {
+        (_, Io::Yuv { full_range, .. }) => {
+            // one frame of packed Y, U, V (forward_yuv.wgsl); pad2 bit 2: full-range input
+            base.pad2 |= 2 | if *full_range { 4 } else { 0 };
+            gpu.empty(h * w.div_ceil(2) * 2)
+        }
+        _ => {
             // copied in one frame at a time (below) into a one-frame buffer, so in_st = 0
             (base.in_off, base.in_st, base.in_sy, base.in_sx) = (0, 0, ww * 3, 3);
             gpu.empty(h * w * 3)
@@ -617,13 +657,16 @@ pub fn run(
         let b = (a + per).min(t_len);
         if in_import.is_none() {
             let t0 = std::time::Instant::now();
-            gpu.write_frames(&b_in, &input, a, b, 0);
+            match &io {
+                Io::Rgb { input, .. } => gpu.write_frames(&b_in, input, a, b, 0),
+                Io::Yuv { y, u, v, .. } => gpu.write_yuv_frame(&b_in, y, u, v, a),
+            }
             t_up += t0.elapsed().as_secs_f64();
         }
         let mut e = gpu.device.create_command_encoder(&Default::default());
         let mut p = base;
         p.pad3 = a as u32;
-        gpu.dispatch(&mut e, "forward", &p, &[&b_in, &b_ftab, &b_mat, &b_planes, &levels0], ww, hh, (b - a) as u32);
+        gpu.dispatch(&mut e, if yuv { "forward_yuv" } else { "forward" }, &p, &[&b_in, &b_ftab, &b_mat, &b_planes, &levels0], ww, hh, (b - a) as u32);
         gpu.queue.submit([e.finish()]);
     }
     if prof { PROFILE.with(|m| *m.borrow_mut().entry("host_upload".into()).or_insert(0.0) += t_up); }
@@ -678,7 +721,7 @@ pub fn run(
     let (fvx, fvy, fsad) = finest.unwrap();
     // Output: the crop is written straight into `out`'s memory if the driver allows, else into a
     // compact buffer that is copied out.
-    let (ot, oh, ow, _) = out.dim();
+    let (ot, oh, ow) = match &io { Io::Rgb { out, .. } => { let d = out.dim(); (d.0, d.1, d.2) } Io::Yuv { oy, .. } => oy.dim() };
     (base.ct, base.cy, base.cx, base.ot, base.oh, base.ow) =
         (crop.0 as u32, crop.1 as u32, crop.2 as u32, ot as u32, oh as u32, ow as u32);
     // 4-6 run on the output frames in batches: while the GPU works on one batch, the previous
@@ -689,19 +732,25 @@ pub fn run(
     // copied-out output) hold one batch, not every frame (lt0 and lo0 in Params): about 60 of the
     // 80 bytes per pixel-frame this stage used to need, so more frames fit in GPU memory at once.
     let per = std::env::var("GIGDENOISE_BATCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize).clamp(1, ot);
-    let out_import = match out_whole {
-        Some(wh) => Some(wh.at(out.as_mut_ptr() as usize)),
-        None => view_span(out.strides(), out.dim()).and_then(|len| unsafe { gpu.import(out.as_mut_ptr() as *const u8, len) }),
+    let out_whole_given = matches!(&io, Io::Rgb { out_whole: Some(_), .. });
+    let out_import = match &mut io {
+        Io::Rgb { out, out_whole, .. } => match out_whole {
+            Some(wh) => Some(wh.at(out.as_mut_ptr() as usize)),
+            None => view_span(out.strides(), out.dim()).and_then(|len| unsafe { gpu.import(out.as_mut_ptr() as *const u8, len) }),
+        },
+        Io::Yuv { .. } => None,
     };
-    let b_out = match &out_import {
-        Some((buf, off)) => {
+    // Words of output per frame: RGB f32, or packed 4:2:2 (final_yuv.wgsl: Y, U and V u16, 4 bytes a pixel)
+    let frame_words = if yuv { oh * ow } else { oh * ow * 3 };
+    let b_out = match (&out_import, &io) {
+        (Some((buf, off)), Io::Rgb { out, .. }) => {
             let st = out.strides();
             (base.out_off, base.out_st, base.out_sy, base.out_sx) = (*off, st[0] as u32, st[1] as u32, st[2] as u32);
             buf.clone()
         }
-        None => {
+        _ => {
             (base.out_off, base.out_st, base.out_sy, base.out_sx) = (0, (oh * ow * 3) as u32, (ow * 3) as u32, 3);
-            gpu.empty(per * oh * ow * 3)
+            gpu.empty(per * frame_words)
         }
     };
     let b_strong = gpu.empty(per * 3 * h * w);
@@ -716,18 +765,34 @@ pub fn run(
     let one = per * h * w;
     let (ta, tb, energy) = (gpu.empty(one), gpu.empty(one), gpu.empty(one));
     let nosub = gpu.empty(1); // blur.wgsl's unused fourth input
-    let frame_words = oh * ow * 3;
     let mut pending: Option<(wgpu::Buffer, usize, usize, wgpu::SubmissionIndex)> = None;
     let mut t_rd = 0.0;
     let mut dbg_t = [0.0f64; 3]; // GIGDENOISE_DBG: read-back wait, copy, release
     let t_run = std::time::Instant::now();
-    let mut drain = |(staging, a, b, idx): (wgpu::Buffer, usize, usize, wgpu::SubmissionIndex), out: &mut ArrayViewMut4<f32>| {
+    let mut drain = |(staging, a, b, idx): (wgpu::Buffer, usize, usize, wgpu::SubmissionIndex), io: &mut Io| {
         let t0 = std::time::Instant::now();
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).unwrap();
         let t1 = std::time::Instant::now();
-        {
+        if let Io::Yuv { oy, ou, ov, .. } = io {
+            // packed Y [oh][ow], U [oh][ow/2], V [oh][ow/2] per frame, u16
+            let view = slice.get_mapped_range().expect("map");
+            let res = bytemuck::cast_slice::<u8, u16>(&view);
+            let (n, c) = (oh * ow, ow / 2);
+            for ti in a..b {
+                let fo = (ti - a) * 2 * n;
+                for r in 0..oh {
+                    let put = |mut dst: numpy::ndarray::ArrayViewMut1<u16>, src: &[u16]| match dst.as_slice_mut() {
+                        Some(d) => d.copy_from_slice(src),
+                        None => dst.iter_mut().zip(src).for_each(|(d, s)| *d = *s),
+                    };
+                    put(oy.slice_mut(s![ti, r, ..]), &res[fo + r * ow..fo + (r + 1) * ow]);
+                    put(ou.slice_mut(s![ti, r, ..]), &res[fo + n + r * c..fo + n + (r + 1) * c]);
+                    put(ov.slice_mut(s![ti, r, ..]), &res[fo + n + n / 2 + r * c..fo + n + n / 2 + (r + 1) * c]);
+                }
+            }
+        } else if let Io::Rgb { out, .. } = io {
             let view = slice.get_mapped_range().expect("map");
             let res = bytemuck::cast_slice::<u8, f32>(&view);
             // Rows are copied by several threads: one thread managed only about 3 GB/s here
@@ -802,7 +867,12 @@ pub fn run(
         q.lt0 = tf;
         // a copied-out output buffer holds just this batch; an imported one is the whole of `out`
         q.lo0 = if out_import.is_none() { a as u32 } else { 0 };
-        gpu.dispatch(&mut e, "final", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab, &b_out], ow as u32, oh as u32, nf);
+        if yuv {
+            // four output pixels a thread (final_yuv.wgsl)
+            gpu.dispatch(&mut e, "final_yuv", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab, &b_out], (ow / 4) as u32, oh as u32, nf);
+        } else {
+            gpu.dispatch(&mut e, "final", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab, &b_out], ow as u32, oh as u32, nf);
+        }
         let staging = out_import.is_none().then(|| {
             let bytes = ((b - a) * frame_words * 4) as u64;
             let st = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -812,10 +882,10 @@ pub fn run(
             st
         });
         let idx = gpu.queue.submit([e.finish()]);
-        if let Some(prev) = pending.take() { drain(prev, out); }
+        if let Some(prev) = pending.take() { drain(prev, &mut io); }
         pending = staging.map(|st| (st, a, b, idx));
     }
-    if let Some(prev) = pending.take() { drain(prev, out); }
+    if let Some(prev) = pending.take() { drain(prev, &mut io); }
     if out_import.is_some() {
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     }
@@ -834,8 +904,8 @@ pub fn run(
     let t_rd = std::time::Instant::now() - std::time::Duration::from_secs_f64(t_rd);
     // Release memory imported for this piece now, while the numpy arrays are certainly still alive;
     // copied-in/out buffers came from empty() and go back to the pool (or are dropped).
-    if in_whole.is_none() && in_import.is_some() { b_in.destroy(); }
-    if out_whole.is_none() && out_import.is_some() { b_out.destroy(); }
+    if !in_whole_given && in_import.is_some() { b_in.destroy(); }
+    if !out_whole_given && out_import.is_some() { b_out.destroy(); }
     pool_recycle();
     if prof { PROFILE.with(|m| *m.borrow_mut().entry("host_read".into()).or_insert(0.0) += t_rd.elapsed().as_secs_f64()); }
 }
@@ -1127,8 +1197,8 @@ fn denoise_tiles<'py>(
             let [S, E, Y0, Y1, X0, X1, s0, e0, y0, y1, x0, x1] = *k;
             let mut o = ov.slice_mut(s![s0..e0, y0..y1, x0..x1, ..]);
             let tr0 = std::time::Instant::now();
-            run(gpu, fr.slice(s![S..E, Y0..Y1, X0..X1, ..]), &mut o, (s0 - S, y0 - Y0, x0 - X0),
-                in_whole.as_ref(), out_whole.as_ref(), &ft, fwd_lo, fwd_step, &m, &mi, &it, il, is, tr, light_tr,
+            let io = Io::Rgb { input: fr.slice(s![S..E, Y0..Y1, X0..X1, ..]), out: &mut o, in_whole: in_whole.as_ref(), out_whole: out_whole.as_ref() };
+            run(gpu, io, (s0 - S, y0 - Y0, x0 - X0), &ft, fwd_lo, fwd_step, &m, &mi, &it, il, is, tr, light_tr,
                 th_y, th_c, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, clog3_io);
             if std::env::var_os("GIGDENOISE_DBG").is_some() { eprintln!("run() call incl. freeing {:.0} ms", tr0.elapsed().as_secs_f64() * 1e3); }
         }
@@ -1145,9 +1215,71 @@ fn denoise_tiles<'py>(
     .map_err(pyo3::exceptions::PyRuntimeError::new_err)
 }
 
+/// denoise_tiles for 10-bit 4:2:2 Y'CbCr: y [T][H][W] and u, v [T][H][W/2] (u16, the camera's
+/// samples; full_range: 0..1023, else legal) in, legal-range oy, ou, ov out (same shapes), converted
+/// to and from RGB on the GPU (forward_yuv.wgsl, final_yuv.wgsl), so a third as many bytes cross the
+/// bus each way as with float RGB. W, and every tile's x bounds, must be multiples of 4.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (y, u, v, oy, ou, ov, tiles, fwd_tables, fwd_lo, fwd_step, matrix, inv_matrix, inv_tables, inv_lo, inv_step,
+                    tr=6, light_tr=2, th_y=2.39, th_c=3.58, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
+                    energy_sigma=3.0, search_range=4, clog3_io=false, full_range=false))]
+#[allow(non_snake_case)]
+fn denoise_tiles_yuv<'py>(
+    py: Python<'py>, y: PyReadonlyArray3<'py, u16>, u: PyReadonlyArray3<'py, u16>, v: PyReadonlyArray3<'py, u16>,
+    mut oy: PyReadwriteArray3<'py, u16>, mut ou: PyReadwriteArray3<'py, u16>, mut ov: PyReadwriteArray3<'py, u16>,
+    tiles: Vec<[usize; 12]>, fwd_tables: PyReadonlyArray2<'py, f32>,
+    fwd_lo: f32, fwd_step: f32, matrix: PyReadonlyArray2<'py, f32>, inv_matrix: PyReadonlyArray2<'py, f32>,
+    inv_tables: PyReadonlyArray2<'py, f32>, inv_lo: PyReadonlyArray1<'py, f32>, inv_step: PyReadonlyArray1<'py, f32>,
+    tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
+    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool,
+) -> PyResult<()> {
+    let (ya, ua, va) = (y.as_array(), u.as_array(), v.as_array());
+    let (mut oya, mut oua, mut ova) = (oy.as_array_mut(), ou.as_array_mut(), ov.as_array_mut());
+    let (t_len, h, w) = ya.dim();
+    let err = |m: &str| Err(pyo3::exceptions::PyValueError::new_err(format!("denoise_tiles_yuv: {m}")));
+    if w % 4 != 0 { return err("the width must be a multiple of 4"); }
+    if ua.dim() != (t_len, h, w / 2) || va.dim() != (t_len, h, w / 2) || oya.dim() != ya.dim() || oua.dim() != ua.dim() || ova.dim() != ua.dim() {
+        return err("y and oy must be [T][H][W], u, v, ou and ov [T][H][W/2]");
+    }
+    for k in &tiles {
+        let [S, E, Y0, Y1, X0, X1, s0, e0, y0, y1, x0, x1] = *k;
+        if !(S <= s0 && s0 < e0 && e0 <= E && E <= t_len && Y0 <= y0 && y0 < y1 && y1 <= Y1 && Y1 <= h
+            && X0 <= x0 && x0 < x1 && x1 <= X1 && X1 <= w) {
+            return err("each tile's kept part must lie inside its input part, inside the frames");
+        }
+        if [X0, X1, x0, x1].iter().any(|x| x % 4 != 0) { return err("tile x bounds must be multiples of 4"); }
+    }
+    let ft: Vec<f32> = fwd_tables.as_array().iter().cloned().collect();
+    let m: Vec<f32> = matrix.as_array().iter().cloned().collect();
+    let mi: Vec<f32> = inv_matrix.as_array().iter().cloned().collect();
+    let it: Vec<f32> = inv_tables.as_array().iter().cloned().collect();
+    let (il, is) = (inv_lo.as_array(), inv_step.as_array());
+    let (il, is) = ([il[0], il[1], il[2]], [is[0], is[1], is[2]]);
+    py.detach(|| -> Result<(), String> {
+        let gpu = gpu_ref().as_ref().map_err(|e| e.clone())?;
+        pool_begin(&tiles.iter().map(|k| [k[1] - k[0], k[3] - k[2], k[5] - k[4], k[7] - k[6], k[9] - k[8], k[11] - k[10]]).collect::<Vec<_>>());
+        for k in &tiles {
+            let [S, E, Y0, Y1, X0, X1, s0, e0, y0, y1, x0, x1] = *k;
+            let io = Io::Yuv {
+                y: ya.slice(s![S..E, Y0..Y1, X0..X1]), u: ua.slice(s![S..E, Y0..Y1, X0 / 2..X1 / 2]),
+                v: va.slice(s![S..E, Y0..Y1, X0 / 2..X1 / 2]),
+                oy: oya.slice_mut(s![s0..e0, y0..y1, x0..x1]), ou: oua.slice_mut(s![s0..e0, y0..y1, x0 / 2..x1 / 2]),
+                ov: ova.slice_mut(s![s0..e0, y0..y1, x0 / 2..x1 / 2]), full_range,
+            };
+            run(gpu, io, (s0 - S, y0 - Y0, x0 - X0), &ft, fwd_lo, fwd_step, &m, &mi, &it, il, is, tr, light_tr,
+                th_y, th_c, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, clog3_io);
+        }
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        Ok(())
+    })
+    .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+}
+
 #[pymodule]
 fn gigdenoise_gpu(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(denoise_tiles, m)?)?;
+    m.add_function(wrap_pyfunction!(denoise_tiles_yuv, m)?)?;
     m.add_function(wrap_pyfunction!(adapter, m)?)?;
     m.add_function(wrap_pyfunction!(max_binding, m)?)?;
     m.add_function(wrap_pyfunction!(discrete_memory, m)?)?;

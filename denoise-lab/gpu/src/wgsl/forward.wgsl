@@ -13,7 +13,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let pix = (t * P.h + y) * P.w + x;
     let s = P.in_off + t * P.in_st + y * P.in_sy + x * P.in_sx;
     var rgb = vec3(src[s], src[s + 1u], src[s + 2u]);
-    if (P.pad2 == 1u) { rgb = clog3cg_to_dwgdi(rgb); }   // camera C-Log3 / Cinema Gamut in
+    if ((P.pad2 & 1u) != 0u) { rgb = clog3cg_to_dwgdi(rgb); }   // camera C-Log3 / Cinema Gamut in
     var v: array<f32, 3>;
     for (var c = 0u; c < 3u; c++) {
         let f = clamp((rgb[c] - P.fwd_lo) / P.fwd_step, 0.0, f32(P.fwd_n - 1u) - 1e-3);

@@ -31,6 +31,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let a = f - f32(i);
         res[c] = itab[c * P.inv_n + i] * (1.0 - a) + itab[c * P.inv_n + i + 1u] * a;
     }
-    if (P.pad2 == 1u) { res = dwgdi_to_clog3cg(res); }   // back to camera C-Log3 / Cinema Gamut
+    if ((P.pad2 & 1u) != 0u) { res = dwgdi_to_clog3cg(res); }   // back to camera C-Log3 / Cinema Gamut
     dst[o_at] = res.x; dst[o_at + 1u] = res.y; dst[o_at + 2u] = res.z;
 }

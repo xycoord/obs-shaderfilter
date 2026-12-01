@@ -1,23 +1,21 @@
 """Denoise camera clips on the GPU and write files ready to edit in DaVinci Resolve.
 
 For Canon R50 V clips (10-bit 4:2:2 HEVC, C-Log3 / Cinema Gamut). Each clip is denoised with the
-lab's GPU temporal denoiser (gpu_blend) and written as an editing file, still in C-Log3 / Cinema
-Gamut so grading works exactly as before, with the camera's audio, frame rate and timecode:
-
-- Windows / Linux: DNxHR HQX (10-bit 4:2:2) .mov. Free Resolve on Windows can't open the camera's
-  10-bit 4:2:2 HEVC but can open these. --no-denoise only converts, which is quicker.
-- macOS: ProRes 422 HQ .mov, on the Mac's hardware ProRes encoder where ffmpeg has it. Free
-  Resolve on a Mac opens the camera files itself, so there only the denoising is needed.
+lab's GPU temporal denoiser (gpu_blend_yuv) and written as a 10-bit 4:2:2 ProRes 422 LT .mov,
+still in C-Log3 / Cinema Gamut so grading works exactly as before, with the camera's audio, frame
+rate and timecode. Free Resolve on Windows can't open the camera's 10-bit 4:2:2 HEVC but can open
+these (--no-denoise only converts, which is quicker); on a Mac, where free Resolve opens the camera
+files itself, the hardware ProRes encoder is used. --codec picks a larger, higher-rate ProRes or
+DNxHR HQX instead (sizes in CODECS below).
 
 Usage (from denoise-lab/, with the venv's Python):
-    python denoise_clip.py CLIP_OR_FOLDER [more ...] [--out FOLDER] [--codec dnxhr|prores]
+    python denoise_clip.py CLIP_OR_FOLDER [more ...] [--out FOLDER] [--codec prores-lt|prores|prores-hq|dnxhr]
                            [--no-denoise] [--start SECONDS] [--seconds SECONDS] [--overwrite]
 Results go next to each clip (or into --out) as <name>_dn.mov (<name>_conv.mov with
 --no-denoise). Needs ffmpeg and ffprobe on PATH.
 """
 import argparse
 import json
-import platform
 import queue
 import subprocess
 import sys
@@ -38,17 +36,29 @@ def encoders():
     return {line.split()[1] for line in out.splitlines()[1:] if len(line.split()) > 1}
 
 
+# Editing codecs, all 10-bit 4:2:2. Size per minute of 4K 23.976 fps, measured on a denoised gig
+# clip (a noisy one is 15-27 % bigger in ProRes; DNxHR's rate is fixed), and luma PSNR against the
+# picture they were made from: the camera's HEVC is about 1.0 GB/min.
+#   prores-lt   ProRes 422 LT   2.1 GB/min   56.5 dB   (default)
+#   prores      ProRes 422      3.0 GB/min   58.3 dB
+#   prores-hq   ProRes 422 HQ   3.9 GB/min   59.7 dB
+#   dnxhr       DNxHR HQX       5.0 GB/min
+CODECS = {"prores-lt": ("lt", "1"), "prores": ("standard", "2"), "prores-hq": ("hq", "3")}
+
+
 def codec_args(codec):
-    """ffmpeg output options for the editing codec. Both are legal-range ("video levels") 10-bit
-    4:2:2, which Resolve reads as such, giving the same picture as the camera's full-range file."""
+    """ffmpeg output options for the editing codec. All are legal-range ("video levels") 10-bit
+    4:2:2, which Resolve reads as such, giving the same picture as the camera's full-range file.
+    ProRes uses the Mac's hardware encoder (prores_videotoolbox) where ffmpeg has it."""
     tags = ["-color_range", "tv", "-colorspace", "bt709"]
     if codec == "raw":                  # uncompressed yuv422p10le, for tests
         return ["-c:v", "rawvideo", "-f", "rawvideo"]
     if codec == "dnxhr":
         return ["-c:v", "dnxhd", "-profile:v", "dnxhr_hqx", *tags]
+    vt, ks = CODECS[codec]
     if "prores_videotoolbox" in encoders():
-        return ["-c:v", "prores_videotoolbox", "-profile:v", "hq", *tags]
-    return ["-c:v", "prores_ks", "-profile:v", "3", *tags]
+        return ["-c:v", "prores_videotoolbox", "-profile:v", vt, *tags]
+    return ["-c:v", "prores_ks", "-profile:v", ks, *tags]
 
 
 def probe(path):
@@ -110,11 +120,21 @@ def denoise(src, dst, info, a):
                            stdin=subprocess.PIPE, bufsize=fsize)
 
     k = 48 if w * h <= 2_100_000 else 24        # new frames read per GPU call
+    # Widths that are a multiple of 4 (1080p, 4K) go through the GPU as the camera's own 10-bit
+    # 4:2:2 samples (gpu_blend_yuv), a third of the bytes of float RGB and no CPU conversion; other
+    # widths as float RGB, converted on the CPU.
+    yuv = w % 4 == 0 and hasattr(g, "denoise_tiles_yuv")
+    L = k + 2 * TR
+
+    def new_buf():
+        if yuv:
+            return [np.empty((L, h, w), np.uint16), np.empty((L, h, w2), np.uint16), np.empty((L, h, w2), np.uint16)]
+        return [np.empty((L, h, w, 3), np.float32)]
+
     # Chunks: each input buffer holds 2*TR frames carried over from the previous chunk, then up to
     # k new ones, decoded straight into it. Two of them, so the reader fills one while the GPU works
     # on the other.
-    shape = (k + 2 * TR, h, w, 3)
-    ins = [np.empty(shape, np.float32), np.empty(shape, np.float32)]
+    ins = [new_buf(), new_buf()]
     in_free = [threading.Semaphore(1), threading.Semaphore(1)]
     filled = queue.Queue()
 
@@ -129,14 +149,20 @@ def denoise(src, dst, info, a):
                     eof = True
                     break
                 p = np.frombuffer(buf, "<u2")
-                g.yuv422_to_rgb(p[:ny].reshape(1, h, w), p[ny:ny + nc].reshape(1, h, w2), p[ny + nc:].reshape(1, h, w2),
-                                ins[bi][2 * TR + n:2 * TR + n + 1], info["range"] == "pc")
+                j = 2 * TR + n
+                if yuv:
+                    ins[bi][0][j] = p[:ny].reshape(h, w)
+                    ins[bi][1][j] = p[ny:ny + nc].reshape(h, w2)
+                    ins[bi][2][j] = p[ny + nc:].reshape(h, w2)
+                else:
+                    g.yuv422_to_rgb(p[:ny].reshape(1, h, w), p[ny:ny + nc].reshape(1, h, w2), p[ny + nc:].reshape(1, h, w2),
+                                    ins[bi][0][j:j + 1], info["range"] == "pc")
                 n += 1
             filled.put((bi, n, eof))
             bi ^= 1
 
     # Two output buffers, so the GPU fills one while the writer empties the other.
-    outs = [np.empty(shape, np.float32), np.empty(shape, np.float32)]
+    outs = [new_buf(), new_buf()]
     free = [threading.Semaphore(1), threading.Semaphore(1)]
     to_write = queue.Queue()
     written = [0]
@@ -145,9 +171,13 @@ def denoise(src, dst, info, a):
         yb, ub, vb = (np.empty((1, h, w), np.uint16), np.empty((1, h, w2), np.uint16), np.empty((1, h, w2), np.uint16))
         while (job := to_write.get()) is not None:
             bi, a0, a1 = job
-            for f in outs[bi][a0:a1]:
-                g.rgb_to_yuv422(f[None], yb, ub, vb)
-                enc.stdin.write(yb.tobytes() + ub.tobytes() + vb.tobytes())
+            for f in range(a0, a1):
+                if yuv:                                  # already legal-range 4:2:2 from the GPU
+                    for plane in outs[bi]:
+                        enc.stdin.write(plane[f].data)
+                else:
+                    g.rgb_to_yuv422(outs[bi][0][f:f + 1], yb, ub, vb)
+                    enc.stdin.write(yb.tobytes() + ub.tobytes() + vb.tobytes())
                 written[0] += 1
             free[bi].release()
         enc.stdin.close()
@@ -173,7 +203,8 @@ def denoise(src, dst, info, a):
         if prev is not None:
             pb, pn = prev
             carry = min(2 * TR, start)
-            ins[bi][2 * TR - carry:2 * TR] = ins[pb][2 * TR + pn - carry:2 * TR + pn]
+            for dst_a, src_a in zip(ins[bi], ins[pb]):
+                dst_a[2 * TR - carry:2 * TR] = src_a[2 * TR + pn - carry:2 * TR + pn]
             in_free[pb].release()                # the reader may refill it now
         c2 = time.time()
         end = start + n if eof else max(start + n - TR, done)
@@ -183,7 +214,12 @@ def denoise(src, dst, info, a):
             free[ob].acquire()
             c3 = time.time()
             m = 2 * TR + n - i0
-            denoisers.gpu_blend(ins[bi][i0:2 * TR + n], clog3_io=True, keep=(done - first, end - first), out=outs[ob][:m])
+            keep = (done - first, end - first)
+            if yuv:
+                yi, ui, vi = (arr[i0:2 * TR + n] for arr in ins[bi])
+                denoisers.gpu_blend_yuv(yi, ui, vi, info["range"] == "pc", keep=keep, out=tuple(arr[:m] for arr in outs[ob]))
+            else:
+                denoisers.gpu_blend(ins[bi][0][i0:2 * TR + n], clog3_io=True, keep=keep, out=outs[ob][0][:m])
             c4 = time.time()
             to_write.put((ob, done - first, end - first))
             ob ^= 1
@@ -220,8 +256,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("inputs", nargs="+", help="camera clips or folders of them")
     ap.add_argument("--out", help="folder for the results (default: next to each clip)")
-    ap.add_argument("--codec", choices=["dnxhr", "prores", "raw"], default="prores" if platform.system() == "Darwin" else "dnxhr",
-                    help="editing codec (default: prores on macOS, dnxhr elsewhere; raw: uncompressed .yuv, for tests)")
+    ap.add_argument("--codec", choices=[*CODECS, "dnxhr", "raw"], default="prores-lt",
+                    help="editing codec: prores-lt (default, about 2.1 GB a minute of 4K), prores (3.0), prores-hq "
+                         "(3.9) or dnxhr (DNxHR HQX, 5.0); raw: uncompressed .yuv, for tests")
     ap.add_argument("--no-denoise", action="store_true", help="only convert to the editing codec")
     ap.add_argument("--start", type=float, default=0, help="start this many seconds in")
     ap.add_argument("--seconds", type=float, default=0, help="only this many seconds")

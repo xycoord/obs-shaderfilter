@@ -440,11 +440,24 @@ def gpu_blend(frames, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_h
     chunks; other frames of the result are left unwritten. out: an array to write into (same shape
     as frames), to avoid allocating a new one per call."""
     import gigdenoise_gpu
+    frames = np.asarray(frames, np.float32)
+    t_len, h, w, _ = frames.shape
+    tiles = _gpu_tiles(t_len, h, w, tr, margin, mem_mb, keep)
+    if out is None:
+        out = np.empty_like(frames)
+    gigdenoise_gpu.denoise_tiles(frames, out, tiles, *_gpu_tables(), **_gpu_params(
+        tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range),
+        **({"clog3_io": True} if clog3_io else {}))
+    return out
+
+
+def _gpu_tiles(t_len, h, w, tr, margin, mem_mb, keep, align=1):
+    """The pieces for gpu_blend (see _gpu_plan), as denoise_tiles takes them; with align, tile x
+    bounds are multiples of it."""
+    import gigdenoise_gpu
     if mem_mb is None:
         free = getattr(gigdenoise_gpu, "available_memory", lambda: 0)()
         mem_mb = _gpu_mem_mb(gigdenoise_gpu.adapter(), gigdenoise_gpu.discrete_memory(), free)
-    frames = np.asarray(frames, np.float32)
-    t_len, h, w, _ = frames.shape
     k0, k1 = keep if keep is not None else (0, t_len)
     # The colour planes are 16 bytes per pixel with degrain_px.wgsl (Metal's default; GIGDENOISE_DEGRAIN
     # overrides it), else 12.
@@ -453,31 +466,55 @@ def gpu_blend(frames, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_h
     tiles_y, tiles_x, span = _gpu_plan(t_len, h, w, tr, margin, mem_mb, gigdenoise_gpu.max_binding() / 2 ** 20, (k0, k1),
                                        plane_bytes=16 if px16 else 12)
     th_, tw_ = -(-h // tiles_y), -(-w // tiles_x)
-    if out is None:
-        out = np.empty_like(frames)
+    tw_ = -(-tw_ // align) * align
+    margin = -(-margin // align) * align
     tiles = []
     for ty in range(tiles_y):
         for tx in range(tiles_x):
             y0, y1 = ty * th_, min((ty + 1) * th_, h)
-            x0, x1 = tx * tw_, min((tx + 1) * tw_, w)
+            x0, x1 = min(tx * tw_, w), min((tx + 1) * tw_, w)
+            if x0 >= x1:
+                continue
             Y0, Y1 = (max(y0 - margin, 0), min(y1 + margin, h)) if tiles_y > 1 else (0, h)
             X0, X1 = (max(x0 - margin, 0), min(x1 + margin, w)) if tiles_x > 1 else (0, w)
             for s in range(k0, k1, span):
                 e = min(s + span, k1)
                 S, E = max(s - tr, 0), min(e + tr, t_len)
                 tiles.append((S, E, Y0, Y1, X0, X1, s, e, y0, y1, x0, x1))
+    return tiles
+
+
+def _gpu_tables():
+    """The noise transform's tables, as denoise_tiles takes them."""
     T = noise_transform()
     inv = T._inverse_tables()
-    unit = 64 * 255.0 / VST_SCALE
     step = (T.grid[-1] - T.grid[0]) / (len(T.grid) - 1)
-    gigdenoise_gpu.denoise_tiles(
-        frames, out, tiles, T.curves.astype(np.float32), float(T.grid[0]), float(step),
-        T.matrix.astype(np.float32), T.inverse.astype(np.float32),
-        np.stack([t[2] for t in inv]).astype(np.float32),
-        np.array([t[0] for t in inv], np.float32), np.array([t[1] for t in inv], np.float32),
-        tr=tr, light_tr=light_tr, th_y=thsad / unit, th_c=thsadc / unit, tex_lo=tex_lo, tex_hi=tex_hi,
-        hp_sigma=hp_sigma, energy_sigma=energy_sigma, search_range=search_range,
-        **({"clog3_io": True} if clog3_io else {}))
+    return (T.curves.astype(np.float32), float(T.grid[0]), float(step), T.matrix.astype(np.float32),
+            T.inverse.astype(np.float32), np.stack([t[2] for t in inv]).astype(np.float32),
+            np.array([t[0] for t in inv], np.float32), np.array([t[1] for t in inv], np.float32))
+
+
+def _gpu_params(tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range):
+    unit = 64 * 255.0 / VST_SCALE
+    return dict(tr=tr, light_tr=light_tr, th_y=thsad / unit, th_c=thsadc / unit, tex_lo=tex_lo, tex_hi=tex_hi,
+                hp_sigma=hp_sigma, energy_sigma=energy_sigma, search_range=search_range)
+
+
+def gpu_blend_yuv(y, u, v, full_range, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_hi=1.0,
+                  hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None):
+    """gpu_blend on camera files' own samples: 10-bit 4:2:2 Y'CbCr in u16, y [T][H][W] and u, v
+    [T][H][W/2] (full_range: 0..1023, else legal range), C-Log3 / Cinema Gamut. Returns legal-range
+    (oy, ou, ov) of the same shapes, ready for an editing codec; or writes into out=(oy, ou, ov).
+    The GPU does the Y'CbCr <-> RGB conversion, so a third as many bytes go to and from it as with
+    float RGB, and no CPU time goes on converting. The width must be a multiple of 4."""
+    import gigdenoise_gpu
+    t_len, h, w = y.shape
+    tiles = _gpu_tiles(t_len, h, w, tr, margin, mem_mb, keep, align=4)
+    if out is None:
+        out = (np.empty_like(y), np.empty_like(u), np.empty_like(v))
+    gigdenoise_gpu.denoise_tiles_yuv(y, u, v, *out, tiles, *_gpu_tables(), **_gpu_params(
+        tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range),
+        clog3_io=True, full_range=bool(full_range))
     return out
 
 

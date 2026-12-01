@@ -1,6 +1,6 @@
 """Checks denoise_clip.py end to end on a synthetic clip: its chunked, streamed output must be
-exactly what one gpu_blend run over the whole clip gives (same frames, same order, nothing lost at
-the chunk joins or the ends).
+exactly what one gpu_blend_yuv run over the whole clip gives (same frames, same order, nothing lost
+at the chunk joins or the ends), and within rounding of the CPU's Y'CbCr conversions.
 
 Makes a 3-second 1080p 10-bit 4:2:2 HEVC clip with noise (ffmpeg's testsrc2 + libx265), runs the
 tool with --codec raw, and compares against decoding, converting and denoising the whole clip at
@@ -34,18 +34,30 @@ with tempfile.TemporaryDirectory() as d:
     raw = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-i", str(src), "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-"],
                                        capture_output=True, check=True).stdout, "<u2").reshape(N, -1)
     ny, nc = W * H, W // 2 * H
-    rgb = np.empty((N, H, W, 3), np.float32)
     c = np.ascontiguousarray
-    g.yuv422_to_rgb(c(raw[:, :ny]).reshape(N, H, W), c(raw[:, ny:ny + nc]).reshape(N, H, W // 2),
-                    c(raw[:, ny + nc:]).reshape(N, H, W // 2), rgb, True)
-    out = denoisers.gpu_blend(rgb, clog3_io=True)
-    y, u, v = np.empty((N, H, W), np.uint16), np.empty((N, H, W // 2), np.uint16), np.empty((N, H, W // 2), np.uint16)
-    g.rgb_to_yuv422(out, y, u, v)
-    want = np.concatenate([y.reshape(N, -1), u.reshape(N, -1), v.reshape(N, -1)], 1).ravel()
+    Y, U, V = c(raw[:, :ny]).reshape(N, H, W), c(raw[:, ny:ny + nc]).reshape(N, H, W // 2), c(raw[:, ny + nc:]).reshape(N, H, W // 2)
+    pack = lambda y, u, v: np.concatenate([y.reshape(N, -1), u.reshape(N, -1), v.reshape(N, -1)], 1).ravel()
 
+    # 1. The tool (camera samples through the GPU, in chunks) against one gpu_blend_yuv run over the
+    #    whole clip: must be identical.
+    want = pack(*denoisers.gpu_blend_yuv(Y, U, V, True))
     assert got.size == want.size, f"frame count: got {got.size / (ny + 2 * nc)}, want {N}"
     diff = np.abs(got.astype(np.int32) - want.astype(np.int32)).reshape(N, -1).max(1)
     bad = np.nonzero(diff)[0]
-    print(f"{N} frames; frames that differ: {list(bad) if len(bad) else 'none'}; largest difference {diff.max()} codes")
+    print(f"{N} frames; frames that differ from a whole-clip run: {list(bad) if len(bad) else 'none'}; largest difference {diff.max()} codes")
     assert not len(bad), "the chunked output differs from a single run over the whole clip"
+
+    # 2. The GPU's Y'CbCr conversions against the CPU ones (float RGB through gpu_blend), with the
+    #    averaging switched off (thresholds near 0): the same maths, so they must agree. With it on,
+    #    a rounding-level difference in the input can flip a motion vector on this clip's sharp
+    #    synthetic edges, so that comparison is only reported (on real footage it stays within 2 codes).
+    y, u, v = np.empty((N, H, W), np.uint16), np.empty((N, H, W // 2), np.uint16), np.empty((N, H, W // 2), np.uint16)
+    rgb = np.empty((N, H, W, 3), np.float32)
+    g.yuv422_to_rgb(Y, U, V, rgb, True)
+    for label, kw in (("as used", {}), ("averaging off", dict(thsad=1e-4, thsadc=1e-4))):
+        g.rgb_to_yuv422(denoisers.gpu_blend(rgb, clog3_io=True, **kw), y, u, v)
+        ref = got if not kw else pack(*denoisers.gpu_blend_yuv(Y, U, V, True, **kw))
+        d = np.abs(ref.astype(np.int32) - pack(y, u, v).astype(np.int32))
+        print(f"GPU vs CPU Y'CbCr conversions, {label}: largest difference {d.max()} codes, {np.mean(d > 0) * 100:.3f} % of samples differ")
+    assert d.max() <= 1, "the GPU's Y'CbCr conversions differ from the CPU's"
     print("OK")
