@@ -159,6 +159,8 @@ impl Gpu {
                     "search" if nv => (16, 4),
                     _ => (8, 8),
                 });
+            // degrain.wgsl shares one 8x8 cell's block vectors across its workgroup.
+            let shape = if name == "degrain" { (8, 8) } else { shape };
             wg.insert(name, shape);
             // The search's current-frame patch in workgroup memory (see search.wgsl): Nvidia only
             // by default. GIGDENOISE_SEARCH_TILE=0/1 overrides.
@@ -408,6 +410,7 @@ pub fn run(
     let (t, hh, ww) = (t_len as u32, h as u32, w as u32);
     let nbx = (ww + 8) / 8 + 1;
     let nby = (hh + 8) / 8 + 1;
+    assert!(tr <= 16, "gpu_blend: tr must be at most 16 (degrain.wgsl's MAXK is 32)");
     // Pairs and the per-frame lookup (k = 2*(d-1) + 0 for t-d, +1 for t+d).
     let mut pairs: Vec<u32> = vec![];
     let mut lookup: Vec<i32> = vec![-1; t_len * 2 * tr];
