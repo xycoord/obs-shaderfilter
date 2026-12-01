@@ -1235,11 +1235,13 @@ fn denoise_tiles<'py>(
 /// samples; full_range: 0..1023, else legal) in, legal-range oy, ou, ov out (same shapes), converted
 /// to and from RGB on the GPU (forward_yuv.wgsl, final_yuv.wgsl), so a third as many bytes cross the
 /// bus each way as with float RGB. W, and every tile's x bounds, must be multiples of 4.
+/// out_first: oy, ou and ov hold frames out_first.. only (fewer frames than y), so a caller that
+/// keeps only some frames needn't hold output memory for the rest.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (y, u, v, oy, ou, ov, tiles, fwd_tables, fwd_lo, fwd_step, matrix, inv_matrix, inv_tables, inv_lo, inv_step,
                     tr=6, light_tr=2, th_y=2.39, th_c=3.58, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-                    energy_sigma=3.0, search_range=4, clog3_io=false, full_range=false))]
+                    energy_sigma=3.0, search_range=4, clog3_io=false, full_range=false, out_first=0))]
 #[allow(non_snake_case)]
 fn denoise_tiles_yuv<'py>(
     py: Python<'py>, y: PyReadonlyArray3<'py, u16>, u: PyReadonlyArray3<'py, u16>, v: PyReadonlyArray3<'py, u16>,
@@ -1248,21 +1250,22 @@ fn denoise_tiles_yuv<'py>(
     fwd_lo: f32, fwd_step: f32, matrix: PyReadonlyArray2<'py, f32>, inv_matrix: PyReadonlyArray2<'py, f32>,
     inv_tables: PyReadonlyArray2<'py, f32>, inv_lo: PyReadonlyArray1<'py, f32>, inv_step: PyReadonlyArray1<'py, f32>,
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
-    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool,
+    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool, out_first: usize,
 ) -> PyResult<()> {
     let (ya, ua, va) = (y.as_array(), u.as_array(), v.as_array());
     let (mut oya, mut oua, mut ova) = (oy.as_array_mut(), ou.as_array_mut(), ov.as_array_mut());
     let (t_len, h, w) = ya.dim();
     let err = |m: &str| Err(pyo3::exceptions::PyValueError::new_err(format!("denoise_tiles_yuv: {m}")));
     if w % 4 != 0 { return err("the width must be a multiple of 4"); }
-    if ua.dim() != (t_len, h, w / 2) || va.dim() != (t_len, h, w / 2) || oya.dim() != ya.dim() || oua.dim() != ua.dim() || ova.dim() != ua.dim() {
-        return err("y and oy must be [T][H][W], u, v, ou and ov [T][H][W/2]");
+    let ot = oya.dim().0;
+    if ua.dim() != (t_len, h, w / 2) || va.dim() != (t_len, h, w / 2) || oya.dim() != (ot, h, w) || oua.dim() != (ot, h, w / 2) || ova.dim() != (ot, h, w / 2) {
+        return err("y must be [T][H][W], oy [OT][H][W], u and v [T][H][W/2], ou and ov [OT][H][W/2]");
     }
     for k in &tiles {
         let [S, E, Y0, Y1, X0, X1, s0, e0, y0, y1, x0, x1] = *k;
         if !(S <= s0 && s0 < e0 && e0 <= E && E <= t_len && Y0 <= y0 && y0 < y1 && y1 <= Y1 && Y1 <= h
-            && X0 <= x0 && x0 < x1 && x1 <= X1 && X1 <= w) {
-            return err("each tile's kept part must lie inside its input part, inside the frames");
+            && X0 <= x0 && x0 < x1 && x1 <= X1 && X1 <= w && out_first <= s0 && e0 - out_first <= ot) {
+            return err("each tile's kept part must lie inside its input part, inside the frames and the output");
         }
         if [X0, X1, x0, x1].iter().any(|x| x % 4 != 0) { return err("tile x bounds must be multiples of 4"); }
     }
@@ -1280,8 +1283,9 @@ fn denoise_tiles_yuv<'py>(
             let io = Io::Yuv {
                 y: ya.slice(s![S..E, Y0..Y1, X0..X1]), u: ua.slice(s![S..E, Y0..Y1, X0 / 2..X1 / 2]),
                 v: va.slice(s![S..E, Y0..Y1, X0 / 2..X1 / 2]),
-                oy: oya.slice_mut(s![s0..e0, y0..y1, x0..x1]), ou: oua.slice_mut(s![s0..e0, y0..y1, x0 / 2..x1 / 2]),
-                ov: ova.slice_mut(s![s0..e0, y0..y1, x0 / 2..x1 / 2]), full_range,
+                oy: oya.slice_mut(s![s0 - out_first..e0 - out_first, y0..y1, x0..x1]),
+                ou: oua.slice_mut(s![s0 - out_first..e0 - out_first, y0..y1, x0 / 2..x1 / 2]),
+                ov: ova.slice_mut(s![s0 - out_first..e0 - out_first, y0..y1, x0 / 2..x1 / 2]), full_range,
             };
             run(gpu, io, (s0 - S, y0 - Y0, x0 - X0), &ft, fwd_lo, fwd_step, &m, &mi, &it, il, is, tr, light_tr,
                 th_y, th_c, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, clog3_io);

@@ -509,15 +509,17 @@ def gpu_blend_yuv(y, u, v, full_range, tr=6, light_tr=2, thsad=300, thsadc=450, 
     [T][H][W/2] (full_range: 0..1023, else legal range), C-Log3 / Cinema Gamut. Returns legal-range
     (oy, ou, ov) of the same shapes, ready for an editing codec; or writes into out=(oy, ou, ov).
     The GPU does the Y'CbCr <-> RGB conversion, so a third as many bytes go to and from it as with
-    float RGB, and no CPU time goes on converting. The width must be a multiple of 4."""
+    float RGB, and no CPU time goes on converting. The width must be a multiple of 4.
+    With keep=(a, b), out may hold just frames a..b (b - a frames) instead of all of them."""
     import gigdenoise_gpu
     t_len, h, w = y.shape
     tiles = _gpu_tiles(t_len, h, w, tr, margin, mem_mb, keep, align=4)
     if out is None:
         out = (np.empty_like(y), np.empty_like(u), np.empty_like(v))
+    out_first = keep[0] if keep is not None and out[0].shape[0] < t_len else 0
     gigdenoise_gpu.denoise_tiles_yuv(y, u, v, *out, tiles, *_gpu_tables(), **_gpu_params(
         tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range),
-        clog3_io=True, full_range=bool(full_range))
+        clog3_io=True, full_range=bool(full_range), out_first=out_first)
     return out
 
 

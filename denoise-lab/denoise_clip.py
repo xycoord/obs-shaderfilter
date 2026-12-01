@@ -16,6 +16,7 @@ Results go next to each clip (or into --out) as <name>_dn.mov (<name>_conv.mov w
 """
 import argparse
 import json
+import os
 import queue
 import subprocess
 import sys
@@ -111,7 +112,11 @@ def denoise(src, dst, info, a):
     ny, nc = w * h, w2 * h
     fsize = (ny + 2 * nc) * 2                      # one yuv422p10le frame: Y, then U, then V
     ss, t = trim(a)
-    dec = subprocess.Popen(["ffmpeg", "-v", "error", *ss, "-i", str(src), *t, "-map", "0:v:0", "-fps_mode", "passthrough",
+    # On a Mac the media engine decodes the camera's 10-bit 4:2:2 HEVC (bit-identical frames, about a
+    # sixth of the CPU time), leaving the CPU and memory bandwidth to the GPU and the encoder; ffmpeg
+    # falls back to software if it can't.
+    hw = ["-hwaccel", "videotoolbox"] if sys.platform == "darwin" else []
+    dec = subprocess.Popen(["ffmpeg", "-v", "error", *hw, *ss, "-i", str(src), *t, "-map", "0:v:0", "-fps_mode", "passthrough",
                             "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-"], stdout=subprocess.PIPE, bufsize=fsize)
     enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-color_range", "tv",
                             "-s", f"{w}x{h}", "-r", info["fps"], "-i", "-", *ss, "-i", str(src), *t, "-map", "0:v"]
@@ -120,6 +125,7 @@ def denoise(src, dst, info, a):
                            stdin=subprocess.PIPE, bufsize=fsize)
 
     k = 48 if w * h <= 2_100_000 else 24        # new frames read per GPU call
+    k = int(os.environ.get("GIGDENOISE_CLIP_K", k))  # for measuring
     # Widths that are a multiple of 4 (1080p, 4K) go through the GPU as the camera's own 10-bit
     # 4:2:2 samples (gpu_blend_yuv), a third of the bytes of float RGB and no CPU conversion; other
     # widths as float RGB, converted on the CPU.
@@ -161,8 +167,16 @@ def denoise(src, dst, info, a):
             filled.put((bi, n, eof))
             bi ^= 1
 
-    # Two output buffers, so the GPU fills one while the writer empties the other.
-    outs = [new_buf(), new_buf()]
+    # Two output buffers, so the GPU fills one while the writer empties the other. On the 4:2:2
+    # route they hold only the frames a chunk keeps (at most k + TR, on the last chunk), not its
+    # 2*TR frames of context too: 0.4 GB less at 4K.
+    def new_out():
+        if yuv:
+            m = k + TR
+            return [np.empty((m, h, w), np.uint16), np.empty((m, h, w2), np.uint16), np.empty((m, h, w2), np.uint16)]
+        return new_buf()
+
+    outs = [new_out(), new_out()]
     free = [threading.Semaphore(1), threading.Semaphore(1)]
     to_write = queue.Queue()
     written = [0]
@@ -173,8 +187,8 @@ def denoise(src, dst, info, a):
             bi, a0, a1 = job
             for f in range(a0, a1):
                 if yuv:                                  # already legal-range 4:2:2 from the GPU
-                    for plane in outs[bi]:
-                        enc.stdin.write(plane[f].data)
+                    for plane in outs[bi]:               # holding the kept frames from index 0
+                        enc.stdin.write(plane[f - a0].data)
                 else:
                     g.rgb_to_yuv422(outs[bi][0][f:f + 1], yb, ub, vb)
                     enc.stdin.write(yb.tobytes() + ub.tobytes() + vb.tobytes())
@@ -217,7 +231,8 @@ def denoise(src, dst, info, a):
             keep = (done - first, end - first)
             if yuv:
                 yi, ui, vi = (arr[i0:2 * TR + n] for arr in ins[bi])
-                denoisers.gpu_blend_yuv(yi, ui, vi, info["range"] == "pc", keep=keep, out=tuple(arr[:m] for arr in outs[ob]))
+                denoisers.gpu_blend_yuv(yi, ui, vi, info["range"] == "pc", keep=keep,
+                                        out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]))
             else:
                 denoisers.gpu_blend(ins[bi][0][i0:2 * TR + n], clog3_io=True, keep=keep, out=outs[ob][0][:m])
             c4 = time.time()

@@ -584,3 +584,27 @@ alternately with `climb.py`, three pairs.
   clip (7.1 against 6.2 fps, two symmetric tiles) but slower on the real one (4.7 against 5.6).
   Worth trying next: output buffers of k frames instead of k + 2*TR (saves about 0.8 GB at 4K),
   importing the YUV input zero-copy like the RGB path, and a smaller k at 4K so one tile fits.
+
+### Clip tool memory on the M1 Pro (2026-12-01)
+
+Twenty seconds of the Foule Live Session's `V_0010C003` (60 s in), ProRes 422 LT. Swap figures are
+from `vm_stat` across the run; Chrome held about 8 GB throughout and swap was nearly full, so
+these runs were all under memory pressure and vary between runs.
+
+- At the start: 4.8 fps, peak 8.9 GB, 10.5 GB swapped out and 5.9 GB back in during the run.
+- **Output buffers hold only the kept frames** (`denoise_tiles_yuv(..., out_first=)`,
+  `gpu_blend_yuv` with a short `out`): k + TR frames instead of k + 2*TR, 0.4 GB less at 4K. Output
+  byte-identical on 5 s of the real clip; `tests/test_denoise_clip.py` passes. Next run: 6.1 fps,
+  2.9 GB swapped out.
+- **Hardware decoding on macOS** (`-hwaccel videotoolbox`): bit-identical frames (framemd5 over 24
+  frames), 7.6 s of CPU for 10 s of 4K against 42 s in software. Speed is hard to separate from
+  swapping (3.6-6.7 fps across runs with it on).
+- **Chunk size and GPU budget**, one real 36-frame chunk in isolation (no decode, encode or swap):
+  111-131 ms per output frame for k = 12-48 and 4 or 6 GB, so the split hardly matters to the GPU;
+  real and synthetic frames cost the same. The benchmark's 59 ms per 4K frame is lower because its
+  edge frames have less context; the tool reprocesses 2*TR frames of context per chunk.
+- In the tool, with hardware decoding: k 12, 4 GB: 6.7 fps, peak 5.6 GB, 0.3 GB swapped out; k 24,
+  4 GB: 6.2 fps, peak 8.9 GB, 3.0 GB out; k 16, 3 GB: 6.6 fps, 5.7 GB; k 12, 3 GB: 6.5 fps, 5.8 GB.
+  One round only (a repeat was stopped when the drive had to be unplugged), so the 4K default stays
+  k = 24; `GIGDENOISE_CLIP_K` sets it for measuring. A smaller k at 4K on 16 GB Macs looks worth
+  confirming.
