@@ -163,6 +163,7 @@ def denoise(src, dst, info, a):
     # side as a single run over the whole clip would give it, and chunking doesn't change the result.
     start, done, carry, ob, prev = 0, 0, 0, 0, None
     t0 = time.time()
+    recent = [(t0, 0)]
     total_frames = info["frames"] if info["frames"] and not (a.seconds or a.start) else None
     tm = {"wait for decode": 0.0, "carry context": 0.0, "wait for writer": 0.0, "GPU": 0.0}
     while True:
@@ -195,10 +196,15 @@ def denoise(src, dst, info, a):
         start += n
         if eof:
             break
-        el = time.time() - t0
+        # Speed over the last few chunks, not since the start: the first chunks also compile the
+        # shaders and allocate GPU memory, which would make the estimate far too slow.
+        recent.append((time.time(), done))
+        del recent[:-5]
+        (ta_, da), (tb_, db) = recent[0], recent[-1]
+        fps = (db - da) / (tb_ - ta_) if tb_ > ta_ else done / (time.time() - t0)
         of = f"/{total_frames}" if total_frames else ""
-        eta = f", {(total_frames - done) / (done / el) / 60:.0f} min left" if total_frames else ""
-        print(f"\r  {done}{of} frames, {done / el:.1f} fps{eta}   ", end="", flush=True)
+        eta = f", about {(total_frames - done) / fps / 60:.0f} min left" if total_frames and fps > 0 else ""
+        print(f"\r  {done}{of} frames, {fps:.1f} fps{eta}   ", end="", flush=True)
     to_write.put(None)
     wt.join()
     dec.wait()
