@@ -3,6 +3,19 @@
 @group(0) @binding(1) var<storage, read> src: array<f32>;
 @group(0) @binding(2) var<storage, read> kern: array<f32>;     // 2*radius+1 taps
 @group(0) @binding(3) var<storage, read_write> dst: array<f32>; // [T][H][W]
+// With pad4 = 1 the blurred values are (src - sub)^2 rather than src, sub a [T][H][W] buffer:
+// the texture measure's squared high-pass, formerly its own pass (hp2), computed while loading.
+@group(0) @binding(4) var<storage, read> sub: array<f32>;
+
+// The value at pixel (sx, sy) of frame t's input.
+fn val(base: u32, t: u32, sx: i32, sy: i32) -> f32 {
+    let v = src[base + u32(sy) * P.w + u32(sx)];
+    if (P.pad4 == 1u) {
+        let d = v - sub[(t * P.h + u32(sy)) * P.w + u32(sx)];
+        return d * d;
+    }
+    return v;
+}
 
 fn refl(i: i32, n: i32) -> i32 {
     var j = i;
@@ -42,7 +55,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                 sx = clamp(x0 + i % i32(TS), 0, w - 1);
                 sy = refl(y0 - r + i / i32(TS), h);
             }
-            tile[i] = src[base + u32(sy) * P.w + u32(sx)];
+            tile[i] = val(base, t, sx, sy);
         }
         workgroupBarrier();
         if (!inside) { return; }
@@ -62,7 +75,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
     for (var j = -r; j <= r; j++) {
         var sx = x; var sy = y;
         if (P.axis == 0u) { sx = refl(x + j, w); } else { sy = refl(y + j, h); }
-        a += kern[u32(j + r)] * src[base + u32(sy) * P.w + u32(sx)];
+        a += kern[u32(j + r)] * val(base, t, sx, sy);
     }
     dst[(t * P.h + id.y) * P.w + id.x] = a;
 }

@@ -664,6 +664,7 @@ pub fn run(
     let (bk1, bk2) = (gpu.storage(bytemuck::cast_slice(&k1)), gpu.storage(bytemuck::cast_slice(&k2)));
     let one = t_len * h * w;
     let (ta, tb, energy) = (gpu.empty(one), gpu.empty(one), gpu.empty(one));
+    let nosub = gpu.empty(1); // blur.wgsl's unused fourth input
     // 4-6 run on the output frames in batches: while the GPU works on one batch, the previous
     // one is copied back into `out`, so the copying hides behind the computing.
     // One frame a batch was best on an RTX 2070 SUPER (two about the same at 1080p, 10 % slower at
@@ -721,16 +722,18 @@ pub fn run(
         // 4. averaging
         gpu.dispatch(&mut e, "degrain", &p, &[&b_planes, &b_lookup, &fvx, &fvy, &fsad, &b_strong, &b_light], ww, hh, nf);
         // 5. texture energy of the light brightness plane
-        let blur = |e: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, stride: u32, kern: &wgpu::Buffer, r: usize, axis: u32, dst: &wgpu::Buffer| {
+        // sub: Some(b) blurs (src - b)^2 instead of src (see blur.wgsl).
+        let blur = |e: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, stride: u32, kern: &wgpu::Buffer, r: usize, axis: u32,
+                    dst: &wgpu::Buffer, sub: Option<&wgpu::Buffer>| {
             let mut q = p;
-            q.radius = r as u32; q.axis = axis; q.pad1 = stride; q.pad2 = 0;
-            gpu.dispatch(e, "blur", &q, &[src, kern, dst], ww, hh, nf);
+            q.radius = r as u32; q.axis = axis; q.pad1 = stride; q.pad2 = 0; q.pad4 = sub.is_some() as u32;
+            gpu.dispatch(e, "blur", &q, &[src, kern, dst, sub.unwrap_or(&nosub)], ww, hh, nf);
         };
-        blur(&mut e, &b_light, 3, &bk1, k1.len() / 2, 0, &ta);
-        blur(&mut e, &ta, 1, &bk1, k1.len() / 2, 1, &tb);
-        gpu.dispatch(&mut e, "hp2", &p, &[&b_light, &tb, &ta], ww, hh, nf);
-        blur(&mut e, &ta, 1, &bk2, k2.len() / 2, 0, &tb);
-        blur(&mut e, &tb, 1, &bk2, k2.len() / 2, 1, &energy);
+        blur(&mut e, &b_light, 3, &bk1, k1.len() / 2, 0, &ta, None);
+        blur(&mut e, &ta, 1, &bk1, k1.len() / 2, 1, &tb, None);
+        // (light - blurred)^2 is formed while loading the next blur (it was the separate hp2 pass)
+        blur(&mut e, &b_light, 3, &bk2, k2.len() / 2, 0, &ta, Some(&tb));
+        blur(&mut e, &ta, 1, &bk2, k2.len() / 2, 1, &energy, None);
         // 6. mix and inverse, for output frames a..b
         let mut q = base;
         q.pad3 = a as u32;
