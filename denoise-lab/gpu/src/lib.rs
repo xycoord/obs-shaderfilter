@@ -176,8 +176,10 @@ impl Gpu {
         // faster than degrain.wgsl on an M1 Pro); degrain.wgsl elsewhere. GIGDENOISE_DEGRAIN=px/once
         // overrides.
         let planes_px = std::env::var("GIGDENOISE_DEGRAIN").map(|v| v == "px").unwrap_or(info.backend == wgpu::Backend::Metal);
-        // Blurs: blur_win.wgsl on Metal, blur.wgsl elsewhere. GIGDENOISE_BLUR=win/plain overrides,
-        // GIGDENOISE_BLUR_N sets blur_win's outputs per thread (measuring).
+        // Blurs: blur_win.wgsl (and blur4.wgsl, see run()) on Metal, where they took blur + hp2 from
+        // 62 to 22 ms on an M1 Pro with the same output; blur.wgsl + hp2.wgsl elsewhere.
+        // GIGDENOISE_BLUR=win/plain overrides. GIGDENOISE_BLUR_N sets blur_win's outputs per thread,
+        // for measuring variants loaded with GIGDENOISE_WGSL_DIR (blur_win.wgsl is written for 4).
         let blur_win = std::env::var("GIGDENOISE_BLUR").map(|v| v == "win").unwrap_or(info.backend == wgpu::Backend::Metal);
         let blur_n: u32 = if blur_win { std::env::var("GIGDENOISE_BLUR_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4).max(1) } else { 1 };
         let mut pipes = std::collections::HashMap::new();
