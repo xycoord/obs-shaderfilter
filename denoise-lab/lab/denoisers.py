@@ -371,12 +371,12 @@ DENOISERS["round8"] = (with_axis("grey", "rust_blend"), ROUND8_PARAMS)
 
 # --- GPU implementation (gpu/, built with `maturin develop --release`) ---------
 
-def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb, keep=None):
+def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb, keep=None, plane_bytes=16):
     """Tiles and frame windows for gpu_blend: the split that processes the fewest pixels in all
     (tile margins and each window's tr frames of context each side are extra work), with a
-    window's working set inside mem_mb and its largest buffer (16 bytes per pixel per frame: the
-    colour planes as stored on Metal) inside the device's binding limit. keep=(a, b): only frames
-    a..b are output (see gpu_blend).
+    window's working set inside mem_mb and its largest buffer (the colour planes, plane_bytes per
+    pixel per frame: 16 as stored on Metal, 12 elsewhere) inside the device's binding limit.
+    keep=(a, b): only frames a..b are output (see gpu_blend).
 
     Working set: about 22 bytes per pixel per frame stay for every frame of a window (colour
     planes 12, or 16 on Metal; brightness 4; pyramid, packed brightness and motion vectors about 6),
@@ -389,7 +389,7 @@ def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb, keep=None):
         for nx in range(1, 9):
             th_, tw_ = -(-h // ny), -(-w // nx)
             px = (th_ + (2 * margin if ny > 1 else 0)) * (tw_ + (2 * margin if nx > 1 else 0))
-            frames_fit = int(min((mem_mb * 2 ** 20 - 64 * px) / (32 * px), max_binding_mb * 2 ** 20 / (16 * px)))
+            frames_fit = int(min((mem_mb * 2 ** 20 - 64 * px) / (32 * px), max_binding_mb * 2 ** 20 / (plane_bytes * px)))
             if frames_fit < min(need, 2 * tr + 1):
                 continue
             span = k1 - k0 if frames_fit >= need else frames_fit - 2 * tr
@@ -446,7 +446,12 @@ def gpu_blend(frames, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_h
     frames = np.asarray(frames, np.float32)
     t_len, h, w, _ = frames.shape
     k0, k1 = keep if keep is not None else (0, t_len)
-    tiles_y, tiles_x, span = _gpu_plan(t_len, h, w, tr, margin, mem_mb, gigdenoise_gpu.max_binding() / 2 ** 20, (k0, k1))
+    # The colour planes are 16 bytes per pixel with degrain_px.wgsl (Metal's default; GIGDENOISE_DEGRAIN
+    # overrides it), else 12.
+    import os
+    px16 = os.environ.get("GIGDENOISE_DEGRAIN", "px" if "(Metal)" in gigdenoise_gpu.adapter() else "") == "px"
+    tiles_y, tiles_x, span = _gpu_plan(t_len, h, w, tr, margin, mem_mb, gigdenoise_gpu.max_binding() / 2 ** 20, (k0, k1),
+                                       plane_bytes=16 if px16 else 12)
     th_, tw_ = -(-h // tiles_y), -(-w // tiles_x)
     if out is None:
         out = np.empty_like(frames)

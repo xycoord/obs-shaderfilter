@@ -3,6 +3,41 @@
 Test bench for denoising Canon R50 V C-Log3 / Cinema Gamut gig footage, working in
 DaVinci Wide Gamut / DaVinci Intermediate like the Resolve pipeline.
 
+## Denoising your clips
+
+`denoise_clip.py` denoises Canon R50 V camera clips on the GPU and writes files ready to edit in
+DaVinci Resolve. The picture stays in C-Log3 / Cinema Gamut, so set up your colour management or
+CST exactly as you would for the camera files; the camera's audio (as 24-bit PCM), frame rate and
+start timecode carry over.
+
+- **Windows:** it writes DNxHR HQX (10-bit 4:2:2) `.mov` files. Free Resolve on Windows can't open
+  the camera's 10-bit 4:2:2 HEVC, but it can open these, so this also replaces any separate
+  "make it editable" transcode. `--no-denoise` does just that conversion, much faster.
+- **macOS:** free Resolve opens the camera files itself, so the tool is only for denoising. It
+  writes ProRes 422 HQ, on the Mac's hardware ProRes encoder where ffmpeg has `prores_videotoolbox`
+  (otherwise ffmpeg's `prores_ks`).
+
+One-off setup: ffmpeg and ffprobe on PATH (Windows: `winget install Gyan.FFmpeg`; macOS:
+`brew install ffmpeg`), then the lab's environment with the GPU crate built
+(`python -m venv .venv`, `pip install maturin numpy scipy`, then `cd gpu && maturin develop --release`;
+see `LAPTOP.md`). On Windows use a python.org Python, not one bundled with another program.
+
+Use, from this folder:
+
+    .venv\Scripts\python denoise_clip.py "E:\path\to\clip.MP4"            (Windows)
+    .venv/bin/python denoise_clip.py /path/to/clip.MP4                     (macOS)
+
+Pass several clips or a whole folder at once. On Windows you can also drag clips or a folder onto
+`denoise_clip.bat`. Results go next to each clip as `<name>_dn.mov` (`<name>_conv.mov` with
+`--no-denoise`); existing results are skipped unless you pass `--overwrite`. Other options:
+`--out FOLDER`, `--codec dnxhr|prores`, and `--start`/`--seconds` to try a short stretch first.
+
+What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 9 frames a second (a minute
+of 23.976 fps footage in about 2.7 minutes), limited by the CPU's decoding and DNxHR encoding;
+1080p about 20 or more; `--no-denoise` at 4K about 23. DNxHR HQX and ProRes 422 HQ at 4K take
+about 5 GB a minute, so leave room on the drive. The denoised picture matches what
+`gpu_blend` gives for the whole clip at once, frame for frame (`tests/test_denoise_clip.py`).
+
 Setup: `python3 -m venv .venv && . .venv/bin/activate && pip install vapoursynth vapoursynth-mvtools vapoursynth-bm3d scikit-image scipy numpy colour-science`
 
 ## Data (not committed)
