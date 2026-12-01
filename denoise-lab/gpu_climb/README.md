@@ -98,6 +98,9 @@ A third session sped up the averaging (`search_time.py --stage degrain`, optiona
 for uneven motion): blocks that share a vector for a reference now share their samples, taking it
 from about 86 to 49 ms, for 0.0083 s per megapixel-frame at 1080p (about 58 frames a second). At
 4K the run is now limited by copying results into numpy on the CPU, which is the next target there.
+On the Mac, re-measure the averaging with `GIGDENOISE_DEGRAIN=once` against the default
+(`degrain_planes.wgsl`): the per-plane shader was chosen there before the sample sharing existed,
+and the new `degrain.wgsl` reads up to four times fewer reference pixels.
 
 Windows setup notes: the build needs the Visual Studio C++ build tools and a python.org Python
 (an MSYS Python, such as Inkscape's on PATH, won't do). If git has no identity on a new machine, set
