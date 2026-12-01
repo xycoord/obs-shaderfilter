@@ -235,9 +235,50 @@ found, and these are now fixed:
 - Older bugs: every process using the GPU crashed at exit (the device is now leaked at shutdown),
   and a one-frame clip or `tr=0` panicked on an empty buffer (buffers are now at least one word).
 
-Still open: the memory budget is 3/4 of the card's memory, not of what is free, so other programs
-holding VRAM can push a run into shared memory.
+It also noted that the memory budget ignored VRAM other programs hold; that is fixed below.
 Default output is bit-identical to before the fixes, and speed is unchanged.
+
+### Memory budget from free VRAM (2026-12-01, RTX 2070 SUPER)
+
+The budget for a discrete GPU was 3/4 of its memory whatever else was using it. It is now capped
+by what the driver says this process can still allocate (`VK_EXT_memory_budget`, heap budget minus
+usage, counting this process's pooled buffers as free), less 512 MB, with a floor of 512 MB:
+`gigdenoise_gpu.available_memory()`. With the card free nothing changes (7019 MB free, so still
+5991 MB and the same plan). 4K, steady state, median of three runs after a warm-up:
+
+| | free-memory budget | old fixed 5991 MB |
+|---|---|---|
+| nothing else on the GPU | 0.75-0.79 s (5991 MB, 2 tiles) | 0.80 s |
+| another process holding about 5 GB, idle | 1.27-1.30 s (4500 MB, 3 tiles) | 1.51 s |
+| another process holding about 5 GB, busy | 2.09-2.52 s (4491 MB, 3 tiles) | 2.98 s |
+
+With the old budget the card ran at 7.7-7.8 GB of 8 GB; with the new one at about 4.5-4.8 GB, as
+Windows can then move the other process's idle memory out. On Windows the driver's budget lets a
+process use more than is physically free (it pages other processes out), so the cap is gentler
+than nvidia-smi's free figure; on Linux, where over-allocating fails instead, it matters more.
+
+### Real-footage check (2026-12-01, RTX 2070 SUPER)
+
+The tuning set's real clips aren't on this PC, so equivalent items were built with
+`lab/realset.py` from the original camera files of the same gig (Ann Lui, C028-C032; 10 items, two
+per clip, into the git-ignored `testset/pc_annlui/real`), plus three 13-frame 4K windows from the
+middle of performances (C029 at 90 s, C031 at 30 s, C032 at 120 s; 36-40 % of each frame moving).
+The GPU code from before these sessions (`bab665e`, run with the same 5991 MB budget so tiling
+matches) was built from a worktree for comparison.
+
+| | real gain, static areas (mean of 10) | 4K speed on the motion windows |
+|---|---|---|
+| GPU before (`bab665e`) | +6.705 dB | 4.8-5.3 fps |
+| GPU now (`23c6325`) | +6.705 dB (each item within 0.04 dB) | 16.2-18.5 fps |
+| Rust CPU | +6.598 dB | 3.3-3.4 fps |
+
+In moving areas the new and old GPU output agree to 60-62 dB PSNR (63-64 dB over the whole frame),
+against about 46 dB between either and the CPU version. Fewer than 0.07 % of pixels differ by more
+than 0.01, in spots of at most about 30 pixels; the largest differences (0.025-0.028) are at the
+frame edges, in near-black areas, where the edge padding changes the order of the sums and a block
+occasionally picks another vector. Side-by-side crops of the worst spots show no visible
+difference. The C030 items have little static area (3-9 %), so their gains are less reliable.
+
 
 ## GPU speed climb on an M1 Pro MacBook (16 GB, Metal, plugged in, Low Power Mode off)
 
