@@ -88,6 +88,12 @@ workgroup memory. Dispatches now take thread counts, and `GIGDENOISE_WG_<stage>=
 `GIGDENOISE_SEARCH_TILE=0/1` and `GIGDENOISE_BATCH_FRAMES` override the choices for measuring. Still
 untried there: subgroup operations, caching reference tiles, and DirectX 12 (wgpu picks Vulkan).
 
+A second session then worked on the search alone (`gpu_climb/search_time.py` times just the
+full-resolution search). Padding the brightness with repeated edge pixels, unrolling the SAD rows,
+and scoring each diamond step's four neighbours in one pass took it from 109 to 47 ms at 1080p,
+for 0.0097 s per megapixel-frame overall (about 50 frames a second). These search changes apply on
+every GPU and haven't been measured on Intel or the Mac. The averaging is now the largest stage.
+
 Windows setup notes: the build needs the Visual Studio C++ build tools and a python.org Python
 (an MSYS Python, such as Inkscape's on PATH, won't do). If git has no identity on a new machine, set
 it for this repository before committing.

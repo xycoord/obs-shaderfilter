@@ -138,6 +138,39 @@ Notes:
   caching reference tiles, and DirectX 12 (wgpu picks Vulkan, and the discrete-memory query is
   Vulkan-only).
 
+### Second session: the motion search (RTX 2070 SUPER)
+
+Measured with `gpu_climb/search_time.py`, the full-resolution search alone (it was over 90 % of the
+search): median of 5 profiled runs, repeatable to about 1 %. `profile.py` now splits the search by level.
+
+| Round | Change | Level-0 search, 1080p | Whole run 1080p / 4K | Result |
+|---|---|---|---|---|
+| start | after round 7 above | 109 ms | 0.0122 / 0.0133 | |
+| 8 | tried-vector list 16 long (was 32) | 106.6 ms | | kept, identical output |
+| 9 | integer byte differences instead of float (no int-to-float conversions) | 110.6 ms | | undone |
+| 10 | brightness padded by 64 px of repeated edge pixels, so edge blocks take the fast path | 84.4 ms | 0.0113 / 0.0126 | kept, quality within 0.001 dB |
+| 11 | 16x16 SAD rows unrolled, a row's 9 words loaded before use | 50.3 ms | 0.0102 / 0.0112 | kept, identical output |
+| 12 | 8x8 SAD rows unrolled too (coarser levels 9.9 → 7.4 ms) | 50.5 ms | 0.0098 / 0.0111 | kept, identical output |
+| 13 | two rows per step; early exit checked every fourth row | 50 ms; 55-60 ms | | undone |
+| 14 | workgroup shapes re-tried after 11-12 | 16x4 51.0, 16x8 50.7, 8x8 52.0, others 53-55 ms | | 16x4 stays; the current-frame tile still matters (68 ms without) |
+| 15 | each diamond step scores its 4 neighbours in one pass over 18 reference rows | 47.0 ms (4K 188 vs 208) | 0.0097 / 0.0109 | kept, identical output |
+| 16 | the same pass also keeping the 4 diagonal sums | 59 ms | | undone |
+
+Final `bench_laptop.py`: GPU 0.0097 at 1080p (about 50 frames a second) and 0.0113 at 4K (about
+11), against Rust CPU 0.0365 and 0.0338.
+
+Notes:
+- A temporary counter in the shader settled what to do: 13.2 candidates are scored per
+  full-resolution block, the early exit almost never fires (15.2 of 16 rows read), and 0.66 of the
+  13 scores took the per-pixel clamping path at the frame edge. Round 10 removed those.
+- After round 10 the search was waiting on memory latency, not bandwidth or arithmetic: avoiding
+  conversions did nothing, while letting a row's loads overlap (round 11) cut it by 40 %. Once that
+  was hidden, arithmetic started to count, which is why the 8-sum pass (round 16) lost and the
+  4-sum pass (round 15) won.
+- Rounds 8-12 and 15 apply on every GPU and haven't been measured on Intel or the Mac.
+- Remaining time at 1080p (stages one at a time): averaging 27 %, copies 34 % (overlapped in a
+  normal run), search 20 %, forward 7 %, blurs 6 %. The averaging is now the largest GPU stage.
+
 ## GPU speed climb on an M1 Pro MacBook (16 GB, Metal, plugged in, Low Power Mode off)
 
 Seconds per megapixel-frame from `gpu_climb/climb.py` (median of 5 runs at 1080p, 3 at 4K). Quality
