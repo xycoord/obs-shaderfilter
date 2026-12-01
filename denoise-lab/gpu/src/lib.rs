@@ -191,7 +191,9 @@ impl Gpu {
             ("blur", if blur_win { include_str!("wgsl/blur_win.wgsl") } else { include_str!("wgsl/blur.wgsl") }),
             ("hp2", include_str!("wgsl/hp2.wgsl")),
             ("final", include_str!("wgsl/final.wgsl")),
-        ] {
+            ("blur4x", include_str!("wgsl/blur4.wgsl")),
+            ("blur4y", include_str!("wgsl/blur4.wgsl")),
+        ].into_iter().filter(|(name, _)| !name.starts_with("blur4") || blur_win) {
             // GIGDENOISE_WGSL_DIR=path: read <path>/<stage>.wgsl instead of the built-in shader
             // where that file exists (measuring only: shader variants without rebuilding).
             let src_owned = std::env::var("GIGDENOISE_WGSL_DIR").ok()
@@ -205,6 +207,9 @@ impl Gpu {
                 .and_then(|v| { let (a, b) = v.split_once(',')?; Some((a.parse().ok()?, b.parse().ok()?)) })
                 .unwrap_or(match name {
                     "search" if nv || info.backend == wgpu::Backend::Metal => (16, 4),
+                    // 256-thread workgroups made blur4's y pass twice as fast as 64 or 128 threads on
+                    // an M1 Pro, whatever their shape; its x pass is the same either way.
+                    "blur4x" | "blur4y" => (16, 16),
                     _ => (8, 8),
                 });
             // degrain.wgsl shares one 8x8 cell's block vectors across its workgroup.
@@ -340,10 +345,10 @@ impl Gpu {
             self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             let dt = t0.elapsed().as_secs_f64();
             // The search is split by pyramid level (its width), since the levels cost very differently.
-            let key = if name == "search" { format!("search_w{}", p.wl) } else { name.to_string() };
+            let key = if name == "search" { format!("search_w{}", p.wl) } else if name.starts_with("blur") { "blur".into() } else { name.to_string() };
             PROFILE.with(|m| *m.borrow_mut().entry(key).or_insert(0.0) += dt);
             // GIGDENOISE_PROFILE=blur also splits the blurs by radius and axis (extra keys, not in the total).
-            if name == "blur" && std::env::var("GIGDENOISE_PROFILE").is_ok_and(|v| v == "blur") {
+            if name.starts_with("blur") && std::env::var("GIGDENOISE_PROFILE").is_ok_and(|v| v == "blur") {
                 PROFILE.with(|m| *m.borrow_mut().entry(format!("blur_r{}_ax{}", p.radius, p.axis)).or_insert(0.0) += dt);
             }
         }
@@ -485,6 +490,18 @@ fn copy_threads() -> usize {
     std::env::var("GIGDENOISE_COPY_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
         std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(1, 8)).unwrap_or(1)
     })
+}
+
+/// The taps of `k` (2r+1 of them) zero-padded for blur4.wgsl's x pass: with r4 = r rounded up to a
+/// multiple of 4, element 4q + i (i = 0..3) is tap 4q + i - 4 - r4 + r, or 0 outside the kernel,
+/// for q = 0..=r4/2 + 1.
+fn kern_vec4(k: &[f32]) -> Vec<f32> {
+    let r = (k.len() / 2) as i32;
+    let r4 = (r + 3) / 4 * 4;
+    (0..4 * (r4 / 2 + 2)).map(|e| {
+        let j = e - 4 - r4 + r;
+        if (0..k.len() as i32).contains(&j) { k[j as usize] } else { 0.0 }
+    }).collect()
 }
 
 fn gauss_kernel(sigma: f32) -> Vec<f32> {
@@ -671,6 +688,10 @@ pub fn run(
     let k1 = gauss_kernel(hp_sigma);
     let k2 = gauss_kernel(energy_sigma);
     let (bk1, bk2) = (gpu.storage(bytemuck::cast_slice(&k1)), gpu.storage(bytemuck::cast_slice(&k2)));
+    // With blur_win, widths that are a multiple of 4 use blur4.wgsl, which reads rows a vec4 at a
+    // time (blur 35 -> 22 ms on an M1 Pro, same output). GIGDENOISE_BLUR4=0 turns it off.
+    let blur4 = gpu.blur_win && ww % 4 == 0 && std::env::var("GIGDENOISE_BLUR4").map_or(true, |v| v != "0");
+    let (bkv1, bkv2) = (gpu.storage(bytemuck::cast_slice(&kern_vec4(&k1))), gpu.storage(bytemuck::cast_slice(&kern_vec4(&k2))));
     let one = t_len * h * w;
     let (ta, tb, energy) = (gpu.empty(one), gpu.empty(one), gpu.empty(one));
     // 4-6 run on the output frames in batches: while the GPU works on one batch, the previous
@@ -735,7 +756,10 @@ pub fn run(
             let mut q = p;
             q.radius = r as u32; q.axis = axis; q.pad1 = stride; q.pad2 = 0; q.pad4 = hp as u32;
             let (nx, ny) = if axis == 0 { (ww.div_ceil(gpu.blur_n), hh) } else { (ww, hh.div_ceil(gpu.blur_n)) };
-            if gpu.blur_win {
+            if blur4 {
+                let kv = if std::ptr::eq(kern, &bk1) { &bkv1 } else { &bkv2 };
+                gpu.dispatch(e, if axis == 0 { "blur4x" } else { "blur4y" }, &q, &[src, kern, dst, &b_light, kv], ww / 4, if axis == 0 { hh } else { hh.div_ceil(4) }, nf);
+            } else if gpu.blur_win {
                 gpu.dispatch(e, "blur", &q, &[src, kern, dst, &b_light], nx, ny, nf);
             } else {
                 gpu.dispatch(e, "blur", &q, &[src, kern, dst], nx, ny, nf);
