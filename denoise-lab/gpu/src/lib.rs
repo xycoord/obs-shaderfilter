@@ -7,7 +7,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use numpy::ndarray::{s, ArrayView4, ArrayViewMut4};
-use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray4, PyReadwriteArray4};
+use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArray4, PyReadwriteArray3, PyReadwriteArray4};
 use pyo3::prelude::*;
 use wgpu::util::DeviceExt;
 
@@ -509,7 +509,7 @@ pub fn run(
     fwd_tab: &[f32], fwd_lo: f32, fwd_step: f32, mat: &[f32], imat: &[f32],
     inv_tab: &[f32], inv_lo: [f32; 3], inv_step: [f32; 3],
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32,
-    hp_sigma: f32, energy_sigma: f32, range: u32,
+    hp_sigma: f32, energy_sigma: f32, range: u32, clog3_io: bool,
 ) {
     let t_start = std::time::Instant::now();
     let (t_len, h, w, _) = input.dim();
@@ -540,6 +540,9 @@ pub fn run(
         inv_lo: [inv_lo[0], inv_lo[1], inv_lo[2], 0.0],
         inv_step: [inv_step[0], inv_step[1], inv_step[2], 1.0],
         range,
+        // pad2 = 1: forward.wgsl and final.wgsl convert from and back to camera C-Log3 / Cinema
+        // Gamut (blur.wgsl sets its own pad2, the plane index).
+        pad2: clog3_io as u32,
         ..Default::default()
     };
     let prof = std::env::var_os("GIGDENOISE_PROFILE").is_some();
@@ -897,15 +900,123 @@ fn available_memory() -> PyResult<u64> {
     }
 }
 
+// ---- 10-bit 4:2:2 Y'CbCr <-> RGB, for feeding camera files in and encoders out --------------
+// BT.709 matrix. Chroma is sited with the even luma samples (left), as HEVC and DNxHR use:
+// upsampling takes the co-sited sample for even pixels and the mean of its neighbours for odd
+// ones; downsampling filters [1, 2, 1] / 4 around each even pixel. Run on several threads with
+// the GIL released. The RGB side is the normalised signal (0..1), as lab.video_io decodes it.
+
+const KR: f32 = 0.2126;
+const KB: f32 = 0.0722;
+
+/// Split `n` rows into contiguous runs, one per thread, and call f(first_row, last_row) on each.
+fn par_rows(n: usize, f: impl Fn(usize, usize) + Sync) {
+    let nth = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(4).clamp(1, 16).min(n.max(1));
+    let per = n.div_ceil(nth);
+    std::thread::scope(|sc| {
+        for i in 0..nth {
+            let (a, b) = (i * per, ((i + 1) * per).min(n));
+            if a < b { let f = &f; sc.spawn(move || f(a, b)); }
+        }
+    });
+}
+
+/// y [T][H][W], u and v [T][H][W/2] (10-bit values in u16) -> out [T][H][W][3] RGB, normalised.
+/// full_range: the source uses 0..1023 (else 64..940 luma, 64..960 chroma).
+#[pyfunction]
+fn yuv422_to_rgb(py: Python<'_>, y: PyReadonlyArray3<'_, u16>, u: PyReadonlyArray3<'_, u16>, v: PyReadonlyArray3<'_, u16>,
+                 mut out: PyReadwriteArray4<'_, f32>, full_range: bool) -> PyResult<()> {
+    let (ya, ua, va) = (y.as_array(), u.as_array(), v.as_array());
+    let mut oa = out.as_array_mut();
+    let (t, h, w) = ya.dim();
+    let w2 = w.div_ceil(2);
+    if ua.dim() != (t, h, w2) || va.dim() != (t, h, w2) || oa.dim() != (t, h, w, 3) {
+        return Err(pyo3::exceptions::PyValueError::new_err("yuv422_to_rgb: shapes must be y [T][H][W], u/v [T][H][ceil(W/2)], out [T][H][W][3]"));
+    }
+    let (ys, us, vs) = (ya.as_slice(), ua.as_slice(), va.as_slice());
+    let os = oa.as_slice_mut();
+    let (Some(ys), Some(us), Some(vs), Some(os)) = (ys, us, vs, os) else {
+        return Err(pyo3::exceptions::PyValueError::new_err("yuv422_to_rgb: arrays must be contiguous"));
+    };
+    let (yo, ys_, co, cs) = if full_range { (0.0f32, 1.0 / 1023.0, 512.0f32, 1.0 / 1023.0) } else { (64.0, 1.0 / 876.0, 512.0, 1.0 / 896.0) };
+    let out_ptr = os.as_mut_ptr() as usize;
+    py.detach(|| par_rows(t * h, |r0, r1| {
+        for r in r0..r1 {
+            let (yr, cr) = (&ys[r * w..(r + 1) * w], r * w2);
+            // Safety: each thread writes only rows r0..r1 of `out`.
+            let o = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(r * w * 3), w * 3) };
+            for x in 0..w {
+                let k = x / 2;
+                let (cb, crv) = if x % 2 == 0 || k + 1 >= w2 {
+                    (us[cr + k] as f32, vs[cr + k] as f32)
+                } else {
+                    (0.5 * (us[cr + k] as f32 + us[cr + k + 1] as f32), 0.5 * (vs[cr + k] as f32 + vs[cr + k + 1] as f32))
+                };
+                let yy = (yr[x] as f32 - yo) * ys_;
+                let (pb, pr) = ((cb - co) * cs, (crv - co) * cs);
+                let rr = yy + 2.0 * (1.0 - KR) * pr;
+                let bb = yy + 2.0 * (1.0 - KB) * pb;
+                let gg = (yy - KR * rr - KB * bb) / (1.0 - KR - KB);
+                o[x * 3] = rr; o[x * 3 + 1] = gg; o[x * 3 + 2] = bb;
+            }
+        }
+    }));
+    Ok(())
+}
+
+/// rgb [T][H][W][3] (normalised) -> legal-range 10-bit y [T][H][W], u and v [T][H][W/2] in u16.
+#[pyfunction]
+fn rgb_to_yuv422(py: Python<'_>, rgb: PyReadonlyArray4<'_, f32>, mut y: PyReadwriteArray3<'_, u16>,
+                 mut u: PyReadwriteArray3<'_, u16>, mut v: PyReadwriteArray3<'_, u16>) -> PyResult<()> {
+    let ra = rgb.as_array();
+    let (t, h, w, _) = ra.dim();
+    let w2 = w.div_ceil(2);
+    let (mut ya, mut ua, mut va) = (y.as_array_mut(), u.as_array_mut(), v.as_array_mut());
+    if ya.dim() != (t, h, w) || ua.dim() != (t, h, w2) || va.dim() != (t, h, w2) || ra.dim().3 != 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err("rgb_to_yuv422: shapes must be rgb [T][H][W][3], y [T][H][W], u/v [T][H][ceil(W/2)]"));
+    }
+    let (Some(rs), Some(ys), Some(us), Some(vs)) = (ra.as_slice(), ya.as_slice_mut(), ua.as_slice_mut(), va.as_slice_mut()) else {
+        return Err(pyo3::exceptions::PyValueError::new_err("rgb_to_yuv422: arrays must be contiguous"));
+    };
+    let (yp, up, vp) = (ys.as_mut_ptr() as usize, us.as_mut_ptr() as usize, vs.as_mut_ptr() as usize);
+    let q = |x: f32| x.round().clamp(0.0, 1023.0) as u16;
+    py.detach(|| par_rows(t * h, |r0, r1| {
+        let mut pb = vec![0f32; w];
+        let mut pr = vec![0f32; w];
+        for r in r0..r1 {
+            let row = &rs[r * w * 3..(r + 1) * w * 3];
+            // Safety: each thread writes only rows r0..r1.
+            let yo = unsafe { std::slice::from_raw_parts_mut((yp as *mut u16).add(r * w), w) };
+            let uo = unsafe { std::slice::from_raw_parts_mut((up as *mut u16).add(r * w2), w2) };
+            let vo = unsafe { std::slice::from_raw_parts_mut((vp as *mut u16).add(r * w2), w2) };
+            for x in 0..w {
+                let (rr, gg, bb) = (row[x * 3], row[x * 3 + 1], row[x * 3 + 2]);
+                let yy = KR * rr + (1.0 - KR - KB) * gg + KB * bb;
+                yo[x] = q(64.0 + 876.0 * yy);
+                pb[x] = (bb - yy) / (2.0 * (1.0 - KB));
+                pr[x] = (rr - yy) / (2.0 * (1.0 - KR));
+            }
+            for k in 0..w2 {
+                let (a, c, b) = ((2 * k).saturating_sub(1), 2 * k, (2 * k + 1).min(w - 1));
+                uo[k] = q(512.0 + 896.0 * 0.25 * (pb[a] + 2.0 * pb[c] + pb[b]));
+                vo[k] = q(512.0 + 896.0 * 0.25 * (pr[a] + 2.0 * pr[c] + pr[b]));
+            }
+        }
+    }));
+    Ok(())
+}
+
 /// Denoise `frames` ([T][H][W][3]) piece by piece into `out` (same shape). Each tile is
 /// (S, E, Y0, Y1, X0, X1, s, e, y0, y1, x0, x1): frames[S:E, Y0:Y1, X0:X1] are denoised together
 /// and the part out[s:e, y0:y1, x0:x1] is kept. Where the driver allows, frames and out are each
 /// imported once as GPU buffers and used in place; otherwise each tile is copied in and out.
+/// With clog3_io, frames and out are camera C-Log3 / Cinema Gamut instead of DWG/DI, converted on
+/// the GPU (common.wgsl).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (frames, out, tiles, fwd_tables, fwd_lo, fwd_step, matrix, inv_matrix, inv_tables, inv_lo, inv_step,
                     tr=6, light_tr=2, th_y=2.39, th_c=3.58, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-                    energy_sigma=3.0, search_range=4))]
+                    energy_sigma=3.0, search_range=4, clog3_io=false))]
 #[allow(non_snake_case)]
 fn denoise_tiles<'py>(
     py: Python<'py>, frames: PyReadonlyArray4<'py, f32>, mut out: PyReadwriteArray4<'py, f32>, tiles: Vec<[usize; 12]>,
@@ -913,9 +1024,8 @@ fn denoise_tiles<'py>(
     fwd_lo: f32, fwd_step: f32, matrix: PyReadonlyArray2<'py, f32>, inv_matrix: PyReadonlyArray2<'py, f32>,
     inv_tables: PyReadonlyArray2<'py, f32>, inv_lo: PyReadonlyArray1<'py, f32>, inv_step: PyReadonlyArray1<'py, f32>,
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
-    energy_sigma: f32, search_range: u32,
+    energy_sigma: f32, search_range: u32, clog3_io: bool,
 ) -> PyResult<()> {
-    let _ = py;
     let fr = frames.as_array();
     let mut ov = out.as_array_mut();
     let (t_len, h, w, c) = fr.dim();
@@ -936,7 +1046,9 @@ fn denoise_tiles<'py>(
     let il = inv_lo.as_array();
     let is = inv_step.as_array();
     let (il, is) = ([il[0], il[1], il[2]], [is[0], is[1], is[2]]);
-    (|| -> Result<(), String> {
+    // Python's GIL is released while the GPU works, so other Python threads (a decoder feeding
+    // frames in, an encoder taking them out) keep running meanwhile.
+    py.detach(|| -> Result<(), String> {
         let gpu = gpu_ref().as_ref().map_err(|e| e.clone())?;
         let prof = std::env::var_os("GIGDENOISE_PROFILE").is_some();
         let t0 = std::time::Instant::now();
@@ -955,7 +1067,7 @@ fn denoise_tiles<'py>(
             let tr0 = std::time::Instant::now();
             run(gpu, fr.slice(s![S..E, Y0..Y1, X0..X1, ..]), &mut o, (s0 - S, y0 - Y0, x0 - X0),
                 in_whole.as_ref(), out_whole.as_ref(), &ft, fwd_lo, fwd_step, &m, &mi, &it, il, is, tr, light_tr,
-                th_y, th_c, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range);
+                th_y, th_c, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, clog3_io);
             if std::env::var_os("GIGDENOISE_DBG").is_some() { eprintln!("run() call incl. freeing {:.0} ms", tr0.elapsed().as_secs_f64() * 1e3); }
         }
         // Release the imported memory before returning, while frames and out are still alive.
@@ -967,7 +1079,7 @@ fn denoise_tiles<'py>(
         if std::env::var_os("GIGDENOISE_DBG").is_some() { eprintln!("denoise_tiles total {:.0} ms, final poll {:.0} ms", t0.elapsed().as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3); }
         if prof { PROFILE.with(|m| *m.borrow_mut().entry("host_release".into()).or_insert(0.0) += t1.elapsed().as_secs_f64()); }
         Ok(())
-    })()
+    })
     .map_err(pyo3::exceptions::PyRuntimeError::new_err)
 }
 
@@ -980,5 +1092,7 @@ fn gigdenoise_gpu(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(profile, m)?)?;
     m.add_function(wrap_pyfunction!(release_pool, m)?)?;
     m.add_function(wrap_pyfunction!(available_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(yuv422_to_rgb, m)?)?;
+    m.add_function(wrap_pyfunction!(rgb_to_yuv422, m)?)?;
     Ok(())
 }

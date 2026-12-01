@@ -22,11 +22,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let o = ((t * 3u + p) * P.h + y) * P.w + x;
         z[p] = strong[o] + mk * (light[o] - strong[o]);
     }
+    var res: vec3<f32>;
     for (var c = 0u; c < 3u; c++) {
         let yv = imat[c * 3u] * z[0] + imat[c * 3u + 1u] * z[1] + imat[c * 3u + 2u] * z[2];
         let f = clamp((yv - P.inv_lo[c]) / P.inv_step[c], 0.0, f32(P.inv_n - 1u) - 1e-3);
         let i = u32(f);
         let a = f - f32(i);
-        dst[o_at + c] = itab[c * P.inv_n + i] * (1.0 - a) + itab[c * P.inv_n + i + 1u] * a;
+        res[c] = itab[c * P.inv_n + i] * (1.0 - a) + itab[c * P.inv_n + i + 1u] * a;
     }
+    if (P.pad2 == 1u) { res = dwgdi_to_clog3cg(res); }   // back to camera C-Log3 / Cinema Gamut
+    dst[o_at] = res.x; dst[o_at + 1u] = res.y; dst[o_at + 2u] = res.z;
 }

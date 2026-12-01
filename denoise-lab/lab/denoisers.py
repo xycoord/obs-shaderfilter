@@ -371,22 +371,24 @@ DENOISERS["round8"] = (with_axis("grey", "rust_blend"), ROUND8_PARAMS)
 
 # --- GPU implementation (gpu/, built with `maturin develop --release`) ---------
 
-def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb):
+def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb, keep=None):
     """Tiles and frame windows for gpu_blend: the split that processes the fewest pixels in all
     (tile margins and each window's tr frames of context each side are extra work), with a
     window's working set (about 96 bytes per pixel per frame) inside mem_mb and its largest
     buffer (16 bytes per pixel per frame: the colour planes as stored on Metal) inside the device's
-    binding limit."""
+    binding limit. keep=(a, b): only frames a..b are output (see gpu_blend)."""
+    k0, k1 = keep if keep is not None else (0, t_len)
+    need = min(k1 + tr, t_len) - max(k0 - tr, 0)   # frames one window over the whole kept range reads
     best = None
     for ny in range(1, 9):
         for nx in range(1, 9):
             th_, tw_ = -(-h // ny), -(-w // nx)
             px = (th_ + (2 * margin if ny > 1 else 0)) * (tw_ + (2 * margin if nx > 1 else 0))
             frames_fit = int(min(mem_mb * 2 ** 20 / (96 * px), max_binding_mb * 2 ** 20 / (16 * px)))
-            if frames_fit < min(t_len, 2 * tr + 1):
+            if frames_fit < min(need, 2 * tr + 1):
                 continue
-            span = t_len if frames_fit >= t_len else frames_fit - 2 * tr
-            work = sum(min(s + span + tr, t_len) - max(s - tr, 0) for s in range(0, t_len, span)) * px * ny * nx
+            span = k1 - k0 if frames_fit >= need else frames_fit - 2 * tr
+            work = sum(min(s + span + tr, t_len) - max(s - tr, 0) for s in range(k0, k1, span)) * px * ny * nx
             if best is None or work < best[0]:
                 best = (work, ny, nx, span)
     if best is None:
@@ -416,7 +418,7 @@ def _gpu_mem_mb(adapter, discrete_bytes=0, free_bytes=0):
 
 
 def gpu_blend(frames, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-              energy_sigma=3.0, search_range=4, margin=96, mem_mb=None):
+              energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, clog3_io=False, keep=None, out=None):
     """Round 5 on the GPU (wgpu compute shaders); same parameters as rust_blend.
 
     The clip is processed in overlapping pieces that fit in GPU memory: windows of frames (with
@@ -425,16 +427,24 @@ def gpu_blend(frames, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_h
     mem_mb defaults to GIGDENOISE_MEM_MB if set; else a quarter of system memory (at most 8192)
     on Metal, where the GPU shares system memory; else 3/4 of a discrete GPU's own memory, capped
     by what is free on it right now; else 2048 (an integrated GPU, which shares, and can push
-    into swap, the system's memory)."""
+    into swap, the system's memory).
+
+    clog3_io: frames are camera C-Log3 / Cinema Gamut (as lab.video_io decodes them) and the
+    result is too; the GPU converts to and from DWG/DI. keep=(a, b): only frames a..b are output
+    (the rest are context, used for the motion search and averaging), for streaming a long clip in
+    chunks; other frames of the result are left unwritten. out: an array to write into (same shape
+    as frames), to avoid allocating a new one per call."""
     import gigdenoise_gpu
     if mem_mb is None:
         free = getattr(gigdenoise_gpu, "available_memory", lambda: 0)()
         mem_mb = _gpu_mem_mb(gigdenoise_gpu.adapter(), gigdenoise_gpu.discrete_memory(), free)
     frames = np.asarray(frames, np.float32)
     t_len, h, w, _ = frames.shape
-    tiles_y, tiles_x, span = _gpu_plan(t_len, h, w, tr, margin, mem_mb, gigdenoise_gpu.max_binding() / 2 ** 20)
+    k0, k1 = keep if keep is not None else (0, t_len)
+    tiles_y, tiles_x, span = _gpu_plan(t_len, h, w, tr, margin, mem_mb, gigdenoise_gpu.max_binding() / 2 ** 20, (k0, k1))
     th_, tw_ = -(-h // tiles_y), -(-w // tiles_x)
-    out = np.empty_like(frames)
+    if out is None:
+        out = np.empty_like(frames)
     tiles = []
     for ty in range(tiles_y):
         for tx in range(tiles_x):
@@ -442,8 +452,8 @@ def gpu_blend(frames, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_h
             x0, x1 = tx * tw_, min((tx + 1) * tw_, w)
             Y0, Y1 = (max(y0 - margin, 0), min(y1 + margin, h)) if tiles_y > 1 else (0, h)
             X0, X1 = (max(x0 - margin, 0), min(x1 + margin, w)) if tiles_x > 1 else (0, w)
-            for s in range(0, t_len, span):
-                e = min(s + span, t_len)
+            for s in range(k0, k1, span):
+                e = min(s + span, k1)
                 S, E = max(s - tr, 0), min(e + tr, t_len)
                 tiles.append((S, E, Y0, Y1, X0, X1, s, e, y0, y1, x0, x1))
     T = noise_transform()
@@ -456,7 +466,8 @@ def gpu_blend(frames, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_h
         np.stack([t[2] for t in inv]).astype(np.float32),
         np.array([t[0] for t in inv], np.float32), np.array([t[1] for t in inv], np.float32),
         tr=tr, light_tr=light_tr, th_y=thsad / unit, th_c=thsadc / unit, tex_lo=tex_lo, tex_hi=tex_hi,
-        hp_sigma=hp_sigma, energy_sigma=energy_sigma, search_range=search_range)
+        hp_sigma=hp_sigma, energy_sigma=energy_sigma, search_range=search_range,
+        **({"clog3_io": True} if clog3_io else {}))
     return out
 
 
