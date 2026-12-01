@@ -254,3 +254,25 @@ frames a second, with the quality guard passing (within 0.002 dB; the edge paddi
 slightly). Turning the current-frame patch on, or going back to 8x8 search workgroups, moved the
 time by 1-3 % either way across two interleaved runs, which is within the drift here, so the
 defaults stay. The Metal-only averaging choice was not re-checked after this merge.
+
+### After merging the RTX 2070 SUPER averaging work (same M1 Pro)
+
+- The new sample-sharing averaging (`degrain.wgsl`) is slower here, not faster: 190-210 ms against
+  150 ms for `degrain_planes.wgsl` on the benchmark and on scene C, and the whole run 10 % slower
+  (two interleaved runs). Metal keeps `degrain_planes.wgsl`.
+- The full-resolution search took 270 ms here against 47 ms on the 2070 SUPER, far more than the
+  hardware difference, and no workgroup shape moved it. Two things in it are slow on Metal: the
+  tried-vector list (a dynamically indexed private array) and the one-pass neighbour sums. Without
+  both, the search takes 200 ms (27 % less) and the coarser levels 20 ms instead of 36, with
+  identical output, because re-scoring a vector can never replace the best. Metal now skips both;
+  `GIGDENOISE_SEARCH_PLAIN=0` restores them. Whole run: 0.0214 → 0.0196 at 1080p, 0.0247 → 0.0218 at
+  4K, back to back.
+- Shader bounds checks (wgpu adds them on Metal) cost about 7 % of the search and the averaging.
+  `GIGDENOISE_UNCHECKED=1` turns them off for measuring; it is not the default, because the frames are
+  numpy memory used in place and an indexing slip would then corrupt it silently.
+- `GIGDENOISE_SUB="old=>new|||old2=>new2"` substitutes text in every shader at load, for trying shader
+  variants without rebuilding.
+- Resources: the run is GPU-bound (stage times add up to the wall time), the 10 CPU cores sit almost
+  idle, and peak memory is 5.6 GB of 16. A 6 or 8 GB working set was no faster than 4 GB at 4K now.
+
+Result: about 0.0195 at 1080p (25 frames a second) and 0.022-0.024 at 4K (4.4 frames a second).

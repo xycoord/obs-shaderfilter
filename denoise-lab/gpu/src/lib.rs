@@ -167,8 +167,9 @@ impl Gpu {
             wg.insert(name, shape);
             // The search's current-frame patch in workgroup memory (see search.wgsl): Nvidia only
             // by default. GIGDENOISE_SEARCH_TILE=0/1 overrides.
+            let metal = info.backend == wgpu::Backend::Metal && std::env::var_os("GIGDENOISE_SEARCH_PLAIN").is_none_or(|v| v != "0");
             let cur_tile = std::env::var("GIGDENOISE_SEARCH_TILE").map(|v| v == "1").unwrap_or(nv);
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let desc = wgpu::ShaderModuleDescriptor {
                 label: Some(name),
                 source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}")
                     .replace("@workgroup_size(8, 8, 1)", &format!("@workgroup_size({}, {}, 1)", shape.0, shape.1))
@@ -176,8 +177,32 @@ impl Gpu {
                     .replace("const WY: u32 = 8u;", &format!("const WY: u32 = {}u;", shape.1))
                     .replace("const CUR_TILE: bool = false;", &format!("const CUR_TILE: bool = {cur_tile};"))
                     // Without the patch, declare no workgroup memory: Metal reserves it even when unused.
-                    .replace("var<workgroup> tile: array<u32, TW * TH>;", if cur_tile { "var<workgroup> tile: array<u32, TW * TH>;" } else { "var<workgroup> tile: array<u32, 1>;" }).into()),
-            });
+                    .replace("var<workgroup> tile: array<u32, TW * TH>;", if cur_tile { "var<workgroup> tile: array<u32, TW * TH>;" } else { "var<workgroup> tile: array<u32, 1>;" })
+                    // On Metal the search skips its tried-vector list (a dynamically indexed private
+                    // array, slow there) and the one-pass neighbour sums: search 27 % faster on an
+                    // M1 Pro, identical output (re-scoring a vector can't change the best).
+                    .replace("const NSEEN: u32 = 16u;", if metal { "const NSEEN: u32 = 0u;" } else { "const NSEEN: u32 = 16u;" })
+                    .replace("var<private> seen: array<vec2<i32>, 16>;", if metal { "var<private> seen: array<vec2<i32>, 1>;" } else { "var<private> seen: array<vec2<i32>, 16>;" })
+                    .replace("const NBR8: bool = true;", if metal { "const NBR8: bool = false;" } else { "const NBR8: bool = true;" }).into()),
+            };
+            // GIGDENOISE_SUB="old=>new|||old2=>new2": text substitutions in every shader (measuring only).
+            let desc = match std::env::var("GIGDENOISE_SUB") {
+                Ok(subs) => {
+                    let wgpu::ShaderSource::Wgsl(src) = desc.source else { unreachable!() };
+                    let mut src = src.into_owned();
+                    for pair in subs.split("|||") {
+                        if let Some((a, b)) = pair.split_once("=>") { src = src.replace(a, b); }
+                    }
+                    wgpu::ShaderModuleDescriptor { label: desc.label, source: wgpu::ShaderSource::Wgsl(src.into()) }
+                }
+                Err(_) => desc,
+            };
+            // GIGDENOISE_UNCHECKED=1: compile without wgpu's per-access bounds checks (measuring only).
+            let module = if std::env::var_os("GIGDENOISE_UNCHECKED").is_some() {
+                unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
+            } else {
+                device.create_shader_module(desc)
+            };
             let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
                 layout: None,
