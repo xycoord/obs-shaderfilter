@@ -221,6 +221,24 @@ Final `bench_laptop.py`: GPU 0.0064 at 1080p (about 75 frames a second) and 0.00
 17), against Rust CPU 0.035 and 0.033: 5.4x and 4.7x. Remaining 4K time per tile: upload about
 72 ms with the GPU mostly idle, then about 262 ms GPU-bound.
 
+### Correctness audit (2026-12-01)
+
+An independent review of everything since `bab665e` (run on the 2070 SUPER, Metal paths emulated)
+found, and these are now fixed:
+- With `search_range` 5 or more, once the tried-vector list (16 entries) was full, a vector at the
+  ±128 limit could take the one-pass sum of the position one pixel beyond it, so its SAD was
+  understated. The one-pass sums are now used only for unclamped neighbours. On the review's zoom
+  clip the one-pass and plain searches are now identical at ranges 3, 4, 5 and 8 (before: up to
+  1.6e-2 apart at 5 and 8). Default `search_range=4` was never affected.
+- The buffer pool kept buffers of sizes the last run didn't use (for example after `tr` changed);
+  it now keeps only the last run's buffers. `gigdenoise_gpu.release_pool()` frees it.
+- Older bugs: every process using the GPU crashed at exit (the device is now leaked at shutdown),
+  and a one-frame clip or `tr=0` panicked on an empty buffer (buffers are now at least one word).
+
+Still open: the memory budget is 3/4 of the card's memory, not of what is free, so other programs
+holding VRAM can push a run into shared memory.
+Default output is bit-identical to before the fixes, and speed is unchanged.
+
 ## GPU speed climb on an M1 Pro MacBook (16 GB, Metal, plugged in, Low Power Mode off)
 
 Seconds per megapixel-frame from `gpu_climb/climb.py` (median of 5 runs at 1080p, 3 at 4K). Quality

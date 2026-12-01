@@ -265,8 +265,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
     }
     let dia = array<vec2<i32>, 4>(vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1));
     let diag = array<vec2<i32>, 4>(vec2(1, 1), vec2(-1, -1), vec2(1, -1), vec2(-1, 1));
-    // Neighbour sums from nbr8 for the centre nb_c, when nb_ok. A clamped neighbour equals the
-    // centre, which was seen, so only unclamped ones are ever looked up.
+    // Neighbour sums from nbr8 for the centre nb_c, when nb_ok. They are for the unclamped
+    // neighbours, so a neighbour clamped at the +-lim limit is scored by sad() instead: it is
+    // usually the centre, which was seen, but once the seen list is full (search_range >= 5) the
+    // centre may not be on it.
     var nb: Nbr; var nb_c = vec2(0, 0); var nb_ok = false;
     for (var it = 0u; it < P.range; it++) {
         let centre = best;
@@ -277,7 +279,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
             let c = clamp(centre + dia[k], vec2(-lim), vec2(lim));
             if (was_seen(c)) { continue; }
             var s: f32;
-            if (nb_ok) { s = nb.a[k]; } else { s = sad(cur, rf, ox, oy, c.x, c.y, best_s); }
+            if (nb_ok && all(c == centre + dia[k])) { s = nb.a[k]; } else { s = sad(cur, rf, ox, oy, c.x, c.y, best_s); }
             if (s < best_s) { best_s = s; best = c; improved = true; }
         }
         if (!improved) { break; }
@@ -293,7 +295,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
         let c = clamp(centre + diag[k], vec2(-lim), vec2(lim));
         if (was_seen(c)) { continue; }
         var s: f32;
-        if (nb_ok) { s = nb.b[k]; } else { s = sad(cur, rf, ox, oy, c.x, c.y, best_s); }
+        if (nb_ok && all(c == centre + diag[k])) { s = nb.b[k]; } else { s = sad(cur, rf, ox, oy, c.x, c.y, best_s); }
         if (s < best_s) { best_s = s; best = c; }
     }
     let o = pi * P.nbxl * P.nbyl + by * P.nbxl + bx;

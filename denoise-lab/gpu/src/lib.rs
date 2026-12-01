@@ -216,10 +216,12 @@ impl Gpu {
         Ok(Gpu { max_binding, discrete_mem, wg, host, metal_import, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
     }
 
+    /// A storage buffer holding `bytes`, at least one word long: a binding can't be empty, which a
+    /// one-frame clip or tr=0 (no frame pairs, no lookup entries) used to hit.
     fn storage(&self, bytes: &[u8]) -> wgpu::Buffer {
         self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
-            contents: bytes,
+            contents: if bytes.is_empty() { &[0u8; 4] } else { bytes },
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         })
     }
@@ -731,8 +733,10 @@ fn profile() -> std::collections::BTreeMap<String, f64> {
 /// Storage buffers kept for reuse. Allocating and freeing a tile's few GB of buffers cost about
 /// 60 ms per 4K tile on an RTX 2070 SUPER, and wgpu zero-fills every new buffer. Pooling is on only
 /// while every piece in a call has the same shape (one tile, symmetric tiles, repeated calls at
-/// one size), so the pool never holds more than one piece's working set; a call with other shapes
-/// empties it. GIGDENOISE_POOL=0 turns it off. The buffers stay allocated between calls.
+/// one size), and after each piece the pool keeps only the buffers that piece used, so it never
+/// holds more than one piece's working set; a call with other shapes empties it.
+/// GIGDENOISE_POOL=0 turns it off. The buffers stay allocated between calls until
+/// release_pool() is called.
 #[derive(Default)]
 struct BufPool {
     on: bool,
@@ -742,7 +746,21 @@ struct BufPool {
 }
 
 thread_local! {
-    static POOL: std::cell::RefCell<BufPool> = std::cell::RefCell::new(BufPool::default());
+    // ManuallyDrop: never freed at thread exit (see GPU below).
+    static POOL: std::cell::RefCell<std::mem::ManuallyDrop<BufPool>> =
+        std::cell::RefCell::new(std::mem::ManuallyDrop::new(BufPool::default()));
+}
+
+/// Free the GPU buffers kept for reuse (they are otherwise kept until a call of another shape).
+#[pyfunction]
+fn release_pool() {
+    POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        p.free.clear();
+        p.out.clear();
+        p.key = None;
+        p.on = false;
+    });
 }
 
 /// Set pooling for a call whose pieces have these shapes: (frames, height, width) of the input
@@ -759,43 +777,54 @@ fn pool_begin(shapes: &[[usize; 6]]) {
     });
 }
 
-/// Return every buffer handed out since the last call to the pool (end of a piece's run).
+/// End of a piece's run: the pool now holds exactly the buffers handed out during it. Anything
+/// left over from before (sizes this run didn't ask for, e.g. after tr changed) is freed.
 fn pool_recycle() {
     POOL.with(|p| {
         let mut p = p.borrow_mut();
         let out = std::mem::take(&mut p.out);
-        if p.on { p.free.extend(out); }
+        p.free = if p.on { out } else { Vec::new() };
+        if std::env::var_os("GIGDENOISE_DBG").is_some() {
+            eprintln!("pool holds {} buffers, {:.0} MB", p.free.len(), p.free.iter().map(|e| e.0).sum::<u64>() as f64 / 1048576.0);
+        }
     });
 }
 
 thread_local! {
-    static GPU: std::cell::OnceCell<Result<Gpu, String>> = const { std::cell::OnceCell::new() };
+    // The device is leaked rather than dropped at thread exit: dropping it during process
+    // teardown crashed every process that used the GPU (access violation at exit on Windows).
+    static GPU: std::cell::OnceCell<&'static Result<Gpu, String>> = const { std::cell::OnceCell::new() };
+}
+
+/// The GPU, opened on first use.
+fn gpu_ref() -> &'static Result<Gpu, String> {
+    GPU.with(|g| *g.get_or_init(|| Box::leak(Box::new(Gpu::new()))))
 }
 
 #[pyfunction]
 fn adapter() -> PyResult<String> {
-    GPU.with(|g| match g.get_or_init(Gpu::new) {
+    match gpu_ref() {
         Ok(gpu) => Ok(gpu.adapter_name.clone()),
         Err(e) => Err(pyo3::exceptions::PyRuntimeError::new_err(e.clone())),
-    })
+    }
 }
 
 /// Largest storage buffer binding the device accepts, in bytes.
 #[pyfunction]
 fn max_binding() -> PyResult<u64> {
-    GPU.with(|g| match g.get_or_init(Gpu::new) {
+    match gpu_ref() {
         Ok(gpu) => Ok(gpu.max_binding),
         Err(e) => Err(pyo3::exceptions::PyRuntimeError::new_err(e.clone())),
-    })
+    }
 }
 
 /// Bytes of a discrete GPU's own memory; 0 for integrated GPUs or when it can't be read.
 #[pyfunction]
 fn discrete_memory() -> PyResult<u64> {
-    GPU.with(|g| match g.get_or_init(Gpu::new) {
+    match gpu_ref() {
         Ok(gpu) => Ok(gpu.discrete_mem),
         Err(e) => Err(pyo3::exceptions::PyRuntimeError::new_err(e.clone())),
-    })
+    }
 }
 
 /// Denoise `frames` ([T][H][W][3]) piece by piece into `out` (same shape). Each tile is
@@ -837,8 +866,8 @@ fn denoise_tiles<'py>(
     let il = inv_lo.as_array();
     let is = inv_step.as_array();
     let (il, is) = ([il[0], il[1], il[2]], [is[0], is[1], is[2]]);
-    GPU.with(|g| -> Result<(), String> {
-        let gpu = g.get_or_init(Gpu::new).as_ref().map_err(|e| e.clone())?;
+    (|| -> Result<(), String> {
+        let gpu = gpu_ref().as_ref().map_err(|e| e.clone())?;
         let prof = std::env::var_os("GIGDENOISE_PROFILE").is_some();
         let t0 = std::time::Instant::now();
         let whole = |p: usize, st: &[isize]| -> Option<Whole> {
@@ -868,7 +897,7 @@ fn denoise_tiles<'py>(
         if std::env::var_os("GIGDENOISE_DBG").is_some() { eprintln!("denoise_tiles total {:.0} ms, final poll {:.0} ms", t0.elapsed().as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3); }
         if prof { PROFILE.with(|m| *m.borrow_mut().entry("host_release".into()).or_insert(0.0) += t1.elapsed().as_secs_f64()); }
         Ok(())
-    })
+    })()
     .map_err(pyo3::exceptions::PyRuntimeError::new_err)
 }
 
@@ -879,5 +908,6 @@ fn gigdenoise_gpu(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(max_binding, m)?)?;
     m.add_function(wrap_pyfunction!(discrete_memory, m)?)?;
     m.add_function(wrap_pyfunction!(profile, m)?)?;
+    m.add_function(wrap_pyfunction!(release_pool, m)?)?;
     Ok(())
 }
