@@ -152,6 +152,11 @@ impl Gpu {
             ("hp2", include_str!("wgsl/hp2.wgsl")),
             ("final", include_str!("wgsl/final.wgsl")),
         ] {
+            // GIGDENOISE_WGSL_DIR=path: read <path>/<stage>.wgsl instead of the built-in shader
+            // where that file exists (measuring only: shader variants without rebuilding).
+            let src_owned = std::env::var("GIGDENOISE_WGSL_DIR").ok()
+                .and_then(|d| std::fs::read_to_string(std::path::Path::new(&d).join(format!("{name}.wgsl"))).ok());
+            let src: &str = src_owned.as_deref().unwrap_or(src);
             // Workgroup shape (threads across, down). The motion search's 16x4 was 13-14 % faster
             // than 8x8 on an RTX 2070 SUPER and 2-3 % on an M1 Pro; 8x8 was best on Intel Arc 130V.
             // GIGDENOISE_WG_<stage>="x,y" overrides, for measuring.
@@ -169,6 +174,10 @@ impl Gpu {
             // by default. GIGDENOISE_SEARCH_TILE=0/1 overrides.
             let metal = info.backend == wgpu::Backend::Metal && std::env::var_os("GIGDENOISE_SEARCH_PLAIN").is_none_or(|v| v != "0");
             let cur_tile = std::env::var("GIGDENOISE_SEARCH_TILE").map(|v| v == "1").unwrap_or(nv);
+            // Integer SADs on the packed bytes and reference rows read in pairs of words (see
+            // search.wgsl): search 42 % faster on an M1 Pro, untried elsewhere, so Metal only.
+            // GIGDENOISE_SEARCH_INT=0/1 overrides.
+            let search_int = std::env::var("GIGDENOISE_SEARCH_INT").map(|v| v == "1").unwrap_or(info.backend == wgpu::Backend::Metal);
             let desc = wgpu::ShaderModuleDescriptor {
                 label: Some(name),
                 source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}")
@@ -183,7 +192,9 @@ impl Gpu {
                     // M1 Pro, identical output (re-scoring a vector can't change the best).
                     .replace("const NSEEN: u32 = 16u;", if metal { "const NSEEN: u32 = 0u;" } else { "const NSEEN: u32 = 16u;" })
                     .replace("var<private> seen: array<vec2<i32>, 16>;", if metal { "var<private> seen: array<vec2<i32>, 1>;" } else { "var<private> seen: array<vec2<i32>, 16>;" })
-                    .replace("const NBR8: bool = true;", if metal { "const NBR8: bool = false;" } else { "const NBR8: bool = true;" }).into()),
+                    .replace("const NBR8: bool = true;", if metal { "const NBR8: bool = false;" } else { "const NBR8: bool = true;" })
+                    .replace("const SAD_INT: bool = false;", &format!("const SAD_INT: bool = {search_int};"))
+                    .replace("const VEC_REF: bool = false;", &format!("const VEC_REF: bool = {search_int};")).into()),
             };
             // GIGDENOISE_SUB="old=>new|||old2=>new2": text substitutions in every shader (measuring only).
             let desc = match std::env::var("GIGDENOISE_SUB") {
@@ -556,7 +567,8 @@ pub fn run(
     for l in (0..levels.len()).rev() {
         let (wl, hl, ref lum32) = levels[l];
         // 8-bit brightness with LUM_PAD pixels of repeated edge on every side (see common.wgsl)
-        let (w4p, hp) = ((wl + 3) / 4 + 2 * LUM_PAD / 4, hl + 2 * LUM_PAD);
+        // (rows rounded up to an even number of words: the search may read them in pairs)
+        let (w4p, hp) = (((wl + 3) / 4 + 2 * LUM_PAD / 4).next_multiple_of(2), hl + 2 * LUM_PAD);
         let lum = &gpu.empty((w4p * hp * t) as usize);
         {
             let mut p = base;
@@ -577,7 +589,8 @@ pub fn run(
             }
             None => (&dummy, &dummy),
         };
-        gpu.dispatch(&mut enc, "search", &p, &[lum, &b_pairs, cvx, cvy, &bvx, &bvy, &bsad], nbxl, nbyl, npairs);
+        // lum twice: as words (binding 1) and as pairs of words (binding 8)
+        gpu.dispatch(&mut enc, "search", &p, &[lum, &b_pairs, cvx, cvy, &bvx, &bvy, &bsad, lum], nbxl, nbyl, npairs);
         if l == 0 {
             finest = Some((bvx, bvy, bsad));
         } else {

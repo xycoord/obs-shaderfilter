@@ -9,6 +9,7 @@
 @group(0) @binding(5) var<storage, read_write> vx: array<i32>; // this level [npairs][nbyl][nbxl]
 @group(0) @binding(6) var<storage, read_write> vy: array<i32>;
 @group(0) @binding(7) var<storage, read_write> sad_out: array<f32>;
+@group(0) @binding(8) var<storage, read> lum2: array<vec2<u32>>;  // the same buffer as lum, 8 bytes at a time
 
 // With CUR_TILE, the workgroup's patch of the current frame is loaded once into workgroup memory:
 // every candidate re-reads the current block, and all blocks in a workgroup share the current
@@ -23,6 +24,67 @@ const TH: u32 = (WY - 1u) * 8u + 16u;
 var<workgroup> tile: array<u32, TW * TH>;
 var<private> tile_x0: i32;  // patch origin, pixels (a multiple of 4)
 var<private> tile_y0: i32;
+
+// SAD_INT: the SADs are added up as integers on the packed bytes (absdiff4 below) instead of
+// unpacking each byte to a float. VEC_REF: reference rows are read 8 bytes at a time through lum2
+// instead of a word at a time. Both are set at load time: on an M1 Pro the search is limited by
+// instructions issued rather than by memory, and together they made it 43 % faster there.
+const SAD_INT: bool = false;
+const VEC_REF: bool = false;
+const K16: f32 = 102.0 / 255.0 / 256.0;  // integer SAD of a 16x16 block to brightness units per pixel
+const K8: f32 = 102.0 / 255.0 / 64.0;
+
+// Per-byte |a - b| of four packed bytes without unpacking them. Bit 7 of the per-byte average of
+// ~a and b is set where a < b; flipping those bytes in both words makes every byte difference
+// non-negative, so one 32-bit subtraction gives all four with no borrows between them.
+fn absdiff4(a: u32, b: u32) -> u32 {
+    let na = ~a;
+    let lt = ((na & b) + (((na ^ b) >> 1u) & 0x7F7F7F7Fu)) & 0x80808080u;
+    let m = (lt << 1u) - (lt >> 7u);                       // 0xFF in the bytes where a < b
+    return (a ^ m) - (b ^ m);
+}
+// A word's four byte differences added into two 16-bit lanes (a 16x16 block's total fits a lane).
+fn lanes(d: u32) -> u32 { return (d & 0x00FF00FFu) + ((d >> 8u) & 0x00FF00FFu); }
+fn lane_sum(acc: u32) -> u32 { return (acc & 0xFFFFu) + (acc >> 16u); }
+
+// Four words of pixels starting `sh` bits into word i of lum (a 16x16 block's reference row).
+fn ref_row16(i: u32, sh: u32) -> vec4<u32> {
+    var w: vec4<u32>; var w5: u32;
+    if (VEC_REF) {
+        // Words i..i+4 from the three pairs holding them (rows are whole pairs, see common.wgsl).
+        let a = lum2[i >> 1u]; let b = lum2[(i >> 1u) + 1u]; let c = lum2[(i >> 1u) + 2u];
+        let odd = (i & 1u) != 0u;
+        w = select(vec4(a, b), vec4(a.y, b, c.x), odd);
+        w5 = select(c.x, c.y, odd);
+    } else {
+        w = vec4(lum[i], lum[i + 1u], lum[i + 2u], lum[i + 3u]); w5 = lum[i + 4u];
+    }
+    if (sh == 0u) { return w; }
+    return (w >> vec4(sh)) | (vec4(w.y, w.z, w.w, w5) << vec4(32u - sh));
+}
+// Two words of pixels starting `sh` bits into word i (an 8x8 block's reference row).
+fn ref_row8(i: u32, sh: u32) -> vec2<u32> {
+    var w: vec2<u32>; var w3: u32;
+    if (VEC_REF) {
+        let a = lum2[i >> 1u]; let b = lum2[(i >> 1u) + 1u];
+        let odd = (i & 1u) != 0u;
+        w = select(a, vec2(a.y, b.x), odd);
+        w3 = select(b.x, b.y, odd);
+    } else {
+        w = vec2(lum[i], lum[i + 1u]); w3 = lum[i + 2u];
+    }
+    if (sh == 0u) { return w; }
+    return (w >> vec2(sh)) | (vec2(w.y, w3) << vec2(32u - sh));
+}
+// The current block's row: four (16x16) or two (8x8) words starting at i.
+fn cur_row16(i: u32) -> vec4<u32> {
+    if (CUR_TILE) { return vec4(tile[i], tile[i + 1u], tile[i + 2u], tile[i + 3u]); }
+    return vec4(lum[i], lum[i + 1u], lum[i + 2u], lum[i + 3u]);
+}
+fn cur_row8(i: u32) -> vec2<u32> {
+    if (CUR_TILE) { return vec2(tile[i], tile[i + 1u]); }
+    return vec2(lum[i], lum[i + 1u]);
+}
 
 fn px(f: u32, x: i32, y: i32) -> f32 {
     let cx = clamp(x, 0, i32(P.wl) - 1);
@@ -55,13 +117,21 @@ fn sad(cur: u32, rf: u32, ox: i32, oy: i32, dx: i32, dy: i32, best: f32) -> f32 
         if (b == 16) {
             // Full-resolution blocks: a row is 4 words (5 for the reference), all loaded before
             // any is used so the loads overlap.
+            if (SAD_INT) {
+                var acc = 0u;
+                for (var j = 0; j < 16; j++) {
+                    let c = cur_row16(ci); let r = ref_row16(ri, sh);
+                    acc += (lanes(absdiff4(c.x, r.x)) + lanes(absdiff4(c.y, r.y)))
+                         + (lanes(absdiff4(c.z, r.z)) + lanes(absdiff4(c.w, r.w)));
+                    let sf = f32(lane_sum(acc)) * K16;
+                    if (sf >= best) { return sf; }
+                    ci += cstep; ri += w4;
+                }
+                return f32(lane_sum(acc)) * K16;
+            }
             for (var j = 0; j < 16; j++) {
-                let r0 = lum[ri]; let r1 = lum[ri + 1u]; let r2 = lum[ri + 2u]; let r3 = lum[ri + 3u]; let r4 = lum[ri + 4u];
-                var c: vec4<u32>;
-                if (CUR_TILE) { c = vec4(tile[ci], tile[ci + 1u], tile[ci + 2u], tile[ci + 3u]); }
-                else { c = vec4(lum[ci], lum[ci + 1u], lum[ci + 2u], lum[ci + 3u]); }
-                var r = vec4(r0, r1, r2, r3);
-                if (sh != 0u) { r = (r >> vec4(sh)) | (vec4(r1, r2, r3, r4) << vec4(32u - sh)); }
+                let r = ref_row16(ri, sh);
+                let c = cur_row16(ci);
                 let d0 = abs(unpack4x8unorm(c.x) - unpack4x8unorm(r.x));
                 let d1 = abs(unpack4x8unorm(c.y) - unpack4x8unorm(r.y));
                 let d2 = abs(unpack4x8unorm(c.z) - unpack4x8unorm(r.z));
@@ -77,12 +147,19 @@ fn sad(cur: u32, rf: u32, ox: i32, oy: i32, dx: i32, dy: i32, best: f32) -> f32 
         }
         if (b == 8) {
             // Coarser levels' 8x8 blocks: 2 words a row (3 for the reference).
+            if (SAD_INT) {
+                var acc = 0u;
+                for (var j = 0; j < 8; j++) {
+                    let c = cur_row8(ci); let r = ref_row8(ri, sh);
+                    acc += lanes(absdiff4(c.x, r.x)) + lanes(absdiff4(c.y, r.y));
+                    let sf = f32(lane_sum(acc)) * K8;
+                    if (sf >= best) { return sf; }
+                    ci += cstep; ri += w4;
+                }
+                return f32(lane_sum(acc)) * K8;
+            }
             for (var j = 0; j < 8; j++) {
-                let r0 = lum[ri]; let r1 = lum[ri + 1u]; let r2 = lum[ri + 2u];
-                var c: vec2<u32>;
-                if (CUR_TILE) { c = vec2(tile[ci], tile[ci + 1u]); } else { c = vec2(lum[ci], lum[ci + 1u]); }
-                var r = vec2(r0, r1);
-                if (sh != 0u) { r = (r >> vec2(sh)) | (vec2(r1, r2) << vec2(32u - sh)); }
+                let c = cur_row8(ci); let r = ref_row8(ri, sh);
                 let d0 = abs(unpack4x8unorm(c.x) - unpack4x8unorm(r.x));
                 let d1 = abs(unpack4x8unorm(c.y) - unpack4x8unorm(r.y));
                 s += (d0.x + d0.y) + (d0.z + d0.w);
