@@ -97,7 +97,12 @@ every GPU and haven't been measured on Intel or the Mac.
 A third session sped up the averaging (`search_time.py --stage degrain`, optionally `--scene C`
 for uneven motion): blocks that share a vector for a reference now share their samples, taking it
 from about 86 to 49 ms, for 0.0083 s per megapixel-frame at 1080p (about 58 frames a second). At
-4K the run is now limited by copying results into numpy on the CPU, which is the next target there.
+4K the run was then limited by copying results into numpy on the CPU. A fourth session copied the
+results back on several threads and reused GPU buffers between pieces and calls of the same shape:
+0.0064 s per megapixel-frame at 1080p (about 75 frames a second) and 0.0070 at 4K (about 17).
+`GIGDENOISE_DBG=1` prints where each piece's time goes; `GIGDENOISE_COPY_THREADS` and
+`GIGDENOISE_POOL=0` override the new choices. The buffer pool applies on every GPU (and should
+help the Mac too, since it also avoids wgpu's zero-fill); it hasn't been measured there.
 On the Mac, re-measure the averaging with `GIGDENOISE_DEGRAIN=once` against the default
 (`degrain_planes.wgsl`): the per-plane shader was chosen there before the sample sharing existed,
 and the new `degrain.wgsl` reads up to four times fewer reference pixels.
