@@ -199,12 +199,26 @@ impl Gpu {
         })
     }
 
+    /// A storage buffer of n_words words: from the pool when pooling is on (see BufPool), else new.
     fn empty(&self, n_words: usize) -> wgpu::Buffer {
-        self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (n_words.max(1) * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let size = (n_words.max(1) * 4) as u64;
+        POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.on {
+                if let Some(i) = p.free.iter().position(|e| e.0 == size) {
+                    let (s, b) = p.free.swap_remove(i);
+                    p.out.push((s, b.clone()));
+                    return b;
+                }
+            }
+            let b = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if p.on { p.out.push((size, b.clone())); }
+            b
         })
     }
 
@@ -671,9 +685,11 @@ pub fn run(
         });
     }
     let t_rd = std::time::Instant::now() - std::time::Duration::from_secs_f64(t_rd);
-    // Release imported memory now, while the numpy arrays are certainly still alive.
-    if in_whole.is_none() { b_in.destroy(); }
-    if out_whole.is_none() { b_out.destroy(); }
+    // Release memory imported for this piece now, while the numpy arrays are certainly still alive;
+    // copied-in/out buffers came from empty() and go back to the pool (or are dropped).
+    if in_whole.is_none() && in_import.is_some() { b_in.destroy(); }
+    if out_whole.is_none() && out_import.is_some() { b_out.destroy(); }
+    pool_recycle();
     if prof { PROFILE.with(|m| *m.borrow_mut().entry("host_read".into()).or_insert(0.0) += t_rd.elapsed().as_secs_f64()); }
 }
 
@@ -685,6 +701,46 @@ thread_local! {
 #[pyfunction]
 fn profile() -> std::collections::BTreeMap<String, f64> {
     PROFILE.with(|m| std::mem::take(&mut *m.borrow_mut()))
+}
+
+/// Storage buffers kept for reuse. Allocating and freeing a tile's few GB of buffers cost about
+/// 60 ms per 4K tile on an RTX 2070 SUPER, and wgpu zero-fills every new buffer. Pooling is on only
+/// while every piece in a call has the same shape (one tile, symmetric tiles, repeated calls at
+/// one size), so the pool never holds more than one piece's working set; a call with other shapes
+/// empties it. GIGDENOISE_POOL=0 turns it off. The buffers stay allocated between calls.
+#[derive(Default)]
+struct BufPool {
+    on: bool,
+    key: Option<[usize; 6]>,
+    free: Vec<(u64, wgpu::Buffer)>,
+    out: Vec<(u64, wgpu::Buffer)>,
+}
+
+thread_local! {
+    static POOL: std::cell::RefCell<BufPool> = std::cell::RefCell::new(BufPool::default());
+}
+
+/// Set pooling for a call whose pieces have these shapes: (frames, height, width) of the input
+/// part, then of the kept part.
+fn pool_begin(shapes: &[[usize; 6]]) {
+    let same = shapes.first().filter(|f| shapes.iter().all(|s| s == *f)).copied();
+    let key = same.filter(|_| std::env::var("GIGDENOISE_POOL").map(|v| v != "0").unwrap_or(true));
+    POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.key != key { p.free.clear(); }
+        p.out.clear();
+        p.key = key;
+        p.on = key.is_some();
+    });
+}
+
+/// Return every buffer handed out since the last call to the pool (end of a piece's run).
+fn pool_recycle() {
+    POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        let out = std::mem::take(&mut p.out);
+        if p.on { p.free.extend(out); }
+    });
 }
 
 thread_local! {
@@ -768,12 +824,15 @@ fn denoise_tiles<'py>(
         let in_whole = whole(fr.as_ptr() as usize, fr.strides());
         let out_whole = whole(ov.as_mut_ptr() as usize, ov.strides());
         if prof { PROFILE.with(|m| *m.borrow_mut().entry("host_import".into()).or_insert(0.0) += t0.elapsed().as_secs_f64()); }
+        pool_begin(&tiles.iter().map(|k| [k[1] - k[0], k[3] - k[2], k[5] - k[4], k[7] - k[6], k[9] - k[8], k[11] - k[10]]).collect::<Vec<_>>());
         for k in &tiles {
             let [S, E, Y0, Y1, X0, X1, s0, e0, y0, y1, x0, x1] = *k;
             let mut o = ov.slice_mut(s![s0..e0, y0..y1, x0..x1, ..]);
+            let tr0 = std::time::Instant::now();
             run(gpu, fr.slice(s![S..E, Y0..Y1, X0..X1, ..]), &mut o, (s0 - S, y0 - Y0, x0 - X0),
                 in_whole.as_ref(), out_whole.as_ref(), &ft, fwd_lo, fwd_step, &m, &mi, &it, il, is, tr, light_tr,
                 th_y, th_c, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range);
+            if std::env::var_os("GIGDENOISE_DBG").is_some() { eprintln!("run() call incl. freeing {:.0} ms", tr0.elapsed().as_secs_f64() * 1e3); }
         }
         // Release the imported memory before returning, while frames and out are still alive.
         let t1 = std::time::Instant::now();
@@ -781,6 +840,7 @@ fn denoise_tiles<'py>(
             wh.buf.destroy();
         }
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        if std::env::var_os("GIGDENOISE_DBG").is_some() { eprintln!("denoise_tiles total {:.0} ms, final poll {:.0} ms", t0.elapsed().as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3); }
         if prof { PROFILE.with(|m| *m.borrow_mut().entry("host_release".into()).or_insert(0.0) += t1.elapsed().as_secs_f64()); }
         Ok(())
     })
