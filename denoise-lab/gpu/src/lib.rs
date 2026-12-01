@@ -595,9 +595,13 @@ pub fn run(
     let nby = (hh + 8) / 8 + 1;
     assert!(tr <= 16, "gpu_blend: tr must be at most 16 (degrain.wgsl's MAXK is 32)");
     // Pairs and the per-frame lookup (k = 2*(d-1) + 0 for t-d, +1 for t+d).
+    // Only the output frames (crop.0 .. crop.0 + ot) are averaged, so only they need vectors; the
+    // context frames either side are searched only as references. In the clip tool's 24-frame
+    // calls with 12 kept, that is 144 pairs instead of 204.
+    let ot_frames = match &io { Io::Rgb { out, .. } => out.dim().0, Io::Yuv { oy, .. } => oy.dim().0 };
     let mut pairs: Vec<u32> = vec![];
     let mut lookup: Vec<i32> = vec![-1; t_len * 2 * tr];
-    for ti in 0..t_len {
+    for ti in crop.0..crop.0 + ot_frames {
         for d in 1..=tr {
             for (s, side) in [(0usize, -1isize), (1, 1)] {
                 let r = ti as isize + side * d as isize;

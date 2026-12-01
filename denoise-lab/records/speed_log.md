@@ -621,3 +621,27 @@ these runs were all under memory pressure and vary between runs.
   needed three, and spatial tiling changes the output slightly: on 5 s of `V_0010C003`, 2.9 % of
   samples differ, 0.03 % by more than 2 codes (out of 1023), at most 59. Chunking itself still
   changes nothing (`tests/test_denoise_clip.py`).
+
+### Search only the kept frames (2026-12-01, M1 Pro)
+
+`run()` searched every frame of a call against its neighbours, but only the kept (output) frames
+are averaged, so the context frames' own vectors were never used. Pairs are now built for the
+kept frames only (they still use the context frames as references). The clip tool's 4K calls (24
+frames in, 12 kept) search 144 pairs instead of 204. Callers that keep every frame (`climb.py`,
+`bench_laptop.py`) are unchanged.
+
+- Output: byte-identical on 5 s of `V_0010C003` through the tool; `climb.py` output identical at
+  1080p and 4K; `tests/test_denoise_clip.py` passes.
+- One real 36- or 24-frame 4K call in isolation: 97-98 ms per output frame, against 114-127.
+- The tool on 20 s of `V_0010C003`: 7.5 and 9.3 fps at k = 12 (peak 5.5 GB; the slower run had 1-2
+  GB of swapping), against 6.4-6.8 before; k = 24 stayed at 6.2 fps with 6 GB swapped out, so k = 12
+  stays the Mac default.
+- What a 12-kept 4K call spends now (`GIGDENOISE_PROFILE`): full-resolution search 37 %, averaging
+  20 %, upload 11 %, forward transform 9 %, final 7 %, blurs 4 %, read-back 4 %, the rest under 5 %.
+  Only the context frames' share of upload, forward, pyramid and packing is still repeated between
+  calls, about a tenth of the call, so carrying it over isn't worth the complexity yet.
+- Aside: `climb.py` at 1080p sometimes runs in a slow mode for a whole process (about 262 against
+  196 ms per 13 frames; forward transform 2.4x and final mix 1.3x slower) and later doesn't. It
+  happens only with zero-copy (a steady 237 ms with `GIGDENOISE_IMPORT=0`), and went away by itself
+  after the heavy tool runs stopped, so it looks like the state of the input and output pages
+  rather than any change here. Alternate builds when comparing 1080p.

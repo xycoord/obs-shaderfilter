@@ -206,6 +206,6 @@ session). Changes since the Mac last merged, all on this branch:
   Then, for memory: the tool's 4:2:2 output buffers hold only the kept frames, macOS decodes on the
   media engine (`-hwaccel videotoolbox`, bit-identical), and on macOS 4K reads 12 new frames a call
   instead of 24 (peak 8.9 -> 5.6 GB, swapping gone with Chrome open): real 4K about 6.4-6.8 fps.
-  The GPU floor for the tool is about 110-130 ms per 4K output frame, because each call reprocesses
-  2*TR frames of context; carrying the forward transform and search over between calls is the next
-  big step.
+  Then the search runs only for the kept frames (the context frames are only references): about
+  98 ms per 4K output frame on the GPU, against 114-127, and 7.5-9.3 fps in the tool on real 4K,
+  identical output. What's still repeated between calls is about a tenth of a call.
