@@ -36,16 +36,17 @@ fn put(o: u32, lo: u32, a: vec4<f32>) {
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let t = id.z + P.pad3;  // pad3: first frame of this batch
+    let tl = t - P.lt0;     // its place in the per-batch buffers (light, blur temporaries)
     let w4 = P.w / 4u;
     if (id.x >= w4 || t >= P.t) { return; }
     // pad1 = plane stride (1 or 3), pad2 = plane index; plane: its first vec4.
-    let plane = (t * P.pad1 + P.pad2) * w4 * P.h;
+    let plane = (tl * P.pad1 + P.pad2) * w4 * P.h;
     let r = i32(P.radius);
-    let lshift = t * 2u * w4 * P.h;  // light plane 0 of frame t, relative to dst
+    let lshift = tl * 2u * w4 * P.h;  // light plane 0 of frame t, relative to dst
     if (P.axis == 0u) {
         if (id.y >= P.h) { return; }
         let row = plane + id.y * w4;
-        let o = (t * P.h + id.y) * w4 + id.x;
+        let o = (tl * P.h + id.y) * w4 + id.x;
         let x0 = i32(id.x) * 4;
         let n = i32(P.w);
         let r4 = (r + 3) / 4 * 4;
@@ -109,7 +110,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             s0 = s1; s1 = s2; s2 = s3;
         }
     }
-    let o = (t * P.h + u32(y0)) * w4 + id.x;
+    let o = (tl * P.h + u32(y0)) * w4 + id.x;
     put(o, o + lshift, a0);
     if (y0 + 1 < n) { put(o + w4, o + w4 + lshift, a1); }
     if (y0 + 2 < n) { put(o + 2u * w4, o + 2u * w4 + lshift, a2); }

@@ -32,6 +32,7 @@ struct Params {
     out_off: u32, out_st: u32, out_sy: u32, out_sx: u32,
     ct: u32, cy: u32, cx: u32, ot: u32,
     oh: u32, ow: u32, pad3: u32, pad4: u32,
+    lt0: u32, lo0: u32, pad5: u32, pad6: u32,
 }
 
 /// Vulkan's VK_EXT_external_memory_host: lets the GPU use ordinary program memory (here the
@@ -449,13 +450,13 @@ impl Gpu {
         Some((buf, ((ptr as usize - start) / 4) as u32))
     }
 
-    /// Copy frames a..b of a (possibly strided) [T][H][W][3] view into `buf`, which holds the
-    /// whole view compactly. The copy reaches the GPU at the next submission.
-    fn write_frames(&self, buf: &wgpu::Buffer, v: &ArrayView4<f32>, a: usize, b: usize) {
+    /// Copy frames a..b of a (possibly strided) [T][H][W][3] view into `buf`, compactly, starting at
+    /// its frame `at`. The copy reaches the GPU at the next submission.
+    fn write_frames(&self, buf: &wgpu::Buffer, v: &ArrayView4<f32>, a: usize, b: usize, at: usize) {
         let (_, h, w, c) = v.dim();
         let row_bytes = w * c * 4;
         let mut map = self.queue
-            .write_buffer_with(buf, (a * h * row_bytes) as u64, std::num::NonZeroU64::new(((b - a) * h * row_bytes) as u64).unwrap())
+            .write_buffer_with(buf, (at * h * row_bytes) as u64, std::num::NonZeroU64::new(((b - a) * h * row_bytes) as u64).unwrap())
             .expect("write_buffer_with");
         // One thread: this runs at about 9 GB/s, and splitting it across threads gained nothing.
         let mut tmp: Vec<f32> = vec![];
@@ -592,8 +593,9 @@ pub fn run(
             buf.clone()
         }
         None => {
-            (base.in_off, base.in_st, base.in_sy, base.in_sx) = (0, hh * ww * 3, ww * 3, 3);
-            gpu.empty(t_len * h * w * 3)
+            // copied in one frame at a time (below) into a one-frame buffer, so in_st = 0
+            (base.in_off, base.in_st, base.in_sy, base.in_sx) = (0, 0, ww * 3, 3);
+            gpu.empty(h * w * 3)
         }
     };
     let b_ftab = gpu.storage(bytemuck::cast_slice(fwd_tab));
@@ -615,7 +617,7 @@ pub fn run(
         let b = (a + per).min(t_len);
         if in_import.is_none() {
             let t0 = std::time::Instant::now();
-            gpu.write_frames(&b_in, &input, a, b);
+            gpu.write_frames(&b_in, &input, a, b, 0);
             t_up += t0.elapsed().as_secs_f64();
         }
         let mut e = gpu.device.create_command_encoder(&Default::default());
@@ -679,6 +681,14 @@ pub fn run(
     let (ot, oh, ow, _) = out.dim();
     (base.ct, base.cy, base.cx, base.ot, base.oh, base.ow) =
         (crop.0 as u32, crop.1 as u32, crop.2 as u32, ot as u32, oh as u32, ow as u32);
+    // 4-6 run on the output frames in batches: while the GPU works on one batch, the previous
+    // one is copied back into `out`, so the copying hides behind the computing.
+    // One frame a batch was best on an RTX 2070 SUPER (two about the same at 1080p, 10 % slower at
+    // 4K; one batch of all frames 15-25 % slower). GIGDENOISE_BATCH_FRAMES overrides it, for measuring.
+    // The buffers used only within a batch (strong, light, the blur temporaries, energy and the
+    // copied-out output) hold one batch, not every frame (lt0 and lo0 in Params): about 60 of the
+    // 80 bytes per pixel-frame this stage used to need, so more frames fit in GPU memory at once.
+    let per = std::env::var("GIGDENOISE_BATCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize).clamp(1, ot);
     let out_import = match out_whole {
         Some(wh) => Some(wh.at(out.as_mut_ptr() as usize)),
         None => view_span(out.strides(), out.dim()).and_then(|len| unsafe { gpu.import(out.as_mut_ptr() as *const u8, len) }),
@@ -691,11 +701,11 @@ pub fn run(
         }
         None => {
             (base.out_off, base.out_st, base.out_sy, base.out_sx) = (0, (oh * ow * 3) as u32, (ow * 3) as u32, 3);
-            gpu.empty(ot * oh * ow * 3)
+            gpu.empty(per * oh * ow * 3)
         }
     };
-    let b_strong = gpu.empty(plane_words);
-    let b_light = gpu.empty(plane_words);
+    let b_strong = gpu.empty(per * 3 * h * w);
+    let b_light = gpu.empty(per * 3 * h * w);
     let k1 = gauss_kernel(hp_sigma);
     let k2 = gauss_kernel(energy_sigma);
     let (bk1, bk2) = (gpu.storage(bytemuck::cast_slice(&k1)), gpu.storage(bytemuck::cast_slice(&k2)));
@@ -703,14 +713,9 @@ pub fn run(
     // time (blur 35 -> 22 ms on an M1 Pro, same output). GIGDENOISE_BLUR4=0 turns it off.
     let blur4 = gpu.blur_win && ww % 4 == 0 && std::env::var("GIGDENOISE_BLUR4").map_or(true, |v| v != "0");
     let (bkv1, bkv2) = (gpu.storage(bytemuck::cast_slice(&kern_vec4(&k1))), gpu.storage(bytemuck::cast_slice(&kern_vec4(&k2))));
-    let one = t_len * h * w;
+    let one = per * h * w;
     let (ta, tb, energy) = (gpu.empty(one), gpu.empty(one), gpu.empty(one));
     let nosub = gpu.empty(1); // blur.wgsl's unused fourth input
-    // 4-6 run on the output frames in batches: while the GPU works on one batch, the previous
-    // one is copied back into `out`, so the copying hides behind the computing.
-    // One frame a batch was best on an RTX 2070 SUPER (two about the same at 1080p, 10 % slower at
-    // 4K; one batch of all frames 15-25 % slower). GIGDENOISE_BATCH_FRAMES overrides it, for measuring.
-    let per = std::env::var("GIGDENOISE_BATCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize).clamp(1, ot);
     let frame_words = oh * ow * 3;
     let mut pending: Option<(wgpu::Buffer, usize, usize, wgpu::SubmissionIndex)> = None;
     let mut t_rd = 0.0;
@@ -760,6 +765,7 @@ pub fn run(
         let mut e = enc.take().unwrap_or_else(|| gpu.device.create_command_encoder(&Default::default()));
         let mut p = base;
         p.pad3 = tf;
+        p.lt0 = tf;  // the per-batch buffers hold frames tf..tf+nf
         // 4. averaging
         gpu.dispatch(&mut e, "degrain", &p, &[&b_planes, &b_lookup, &fvx, &fvy, &fsad, &b_strong, &b_light], ww, hh, nf);
         // 5. texture energy of the light brightness plane
@@ -793,13 +799,16 @@ pub fn run(
         // 6. mix and inverse, for output frames a..b
         let mut q = base;
         q.pad3 = a as u32;
+        q.lt0 = tf;
+        // a copied-out output buffer holds just this batch; an imported one is the whole of `out`
+        q.lo0 = if out_import.is_none() { a as u32 } else { 0 };
         gpu.dispatch(&mut e, "final", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab, &b_out], ow as u32, oh as u32, nf);
         let staging = out_import.is_none().then(|| {
             let bytes = ((b - a) * frame_words * 4) as u64;
             let st = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None, size: bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             });
-            e.copy_buffer_to_buffer(&b_out, (a * frame_words * 4) as u64, &st, 0, bytes);
+            e.copy_buffer_to_buffer(&b_out, 0, &st, 0, bytes);
             st
         });
         let idx = gpu.queue.submit([e.finish()]);

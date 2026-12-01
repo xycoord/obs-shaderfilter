@@ -12,14 +12,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let oz = id.z + P.pad3;  // output frame; pad3: first output frame of this batch
     if (id.x >= P.ow || id.y >= P.oh || oz >= P.ot) { return; }
     let t = oz + P.ct;
+    let tl = t - P.lt0;     // its place in the per-batch buffers (strong, light, energy)
     let y = id.y + P.cy;
     let x = id.x + P.cx;
-    let pix = (t * P.h + y) * P.w + x;
-    let o_at = P.out_off + oz * P.out_st + id.y * P.out_sy + id.x * P.out_sx;
+    let pix = (tl * P.h + y) * P.w + x;
+    let o_at = P.out_off + (oz - P.lo0) * P.out_st + id.y * P.out_sy + id.x * P.out_sx;
     let mk = clamp((energy[pix] - P.tex_lo) / (P.tex_hi - P.tex_lo), 0.0, 1.0);
     var z: array<f32, 3>;
     for (var p = 0u; p < 3u; p++) {
-        let o = ((t * 3u + p) * P.h + y) * P.w + x;
+        let o = ((tl * 3u + p) * P.h + y) * P.w + x;
         z[p] = strong[o] + mk * (light[o] - strong[o]);
     }
     var res: vec3<f32>;

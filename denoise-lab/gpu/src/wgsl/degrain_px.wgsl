@@ -38,6 +38,7 @@ var<workgroup> tab: array<vec4<f32>, 128>;
 fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) li: u32,
         @builtin(workgroup_id) wid: vec3<u32>) {
     let x = i32(id.x); let y = i32(id.y); let t = id.z + P.pad3;  // pad3: first frame of this batch
+    let tl = t - P.lt0;     // its place in the per-batch buffers (light, blur temporaries)
     let nk = 2u * P.tr;
     let bx1 = i32(wid.x) + 1; let by1 = i32(wid.y) + 1;   // = (x + 8) / 8 and (y + 8) / 8 here
     if (t < P.t) {
@@ -79,7 +80,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
         al0 += ww * vl0 / nly; al1 += ww * vl1 / nlc; al2 += ww * vl2 / nlc;
     }
     let hw = P.h * P.w;
-    let o = (t * 3u * P.h + id.y) * P.w + id.x;
+    let o = (tl * 3u * P.h + id.y) * P.w + id.x;
     strong[o] = as0; strong[o + hw] = as1; strong[o + 2u * hw] = as2;
     light[o] = al0; light[o + hw] = al1; light[o + 2u * hw] = al2;
 }

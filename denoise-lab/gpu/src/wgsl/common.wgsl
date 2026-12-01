@@ -16,6 +16,9 @@ struct Params {
     out_off: u32, out_st: u32, out_sy: u32, out_sx: u32,
     ct: u32, cy: u32, cx: u32, ot: u32,
     oh: u32, ow: u32, pad3: u32, pad4: u32,
+    // first frame held in the per-batch buffers (strong, light, blur temporaries, energy), and the
+    // first output frame held in the output buffer (0 when it holds them all)
+    lt0: u32, lo0: u32, pad5: u32, pad6: u32,
 };
 @group(0) @binding(0) var<uniform> P: Params;
 

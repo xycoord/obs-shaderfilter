@@ -38,8 +38,9 @@ var<workgroup> tile: array<f32, 768>;   // TS * (TS + 2 * MAXR)
 fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
         @builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
     let x = i32(id.x); let y = i32(id.y); let t = id.z + P.pad3;  // pad3: first frame of this batch
+    let tl = t - P.lt0;     // its place in the per-batch buffers (light, blur temporaries)
     // pad1 = plane stride (1 or 3), pad2 = plane index
-    let base = (t * P.pad1 + P.pad2) * P.w * P.h;
+    let base = (tl * P.pad1 + P.pad2) * P.w * P.h;
     let r = i32(P.radius);
     let w = i32(P.w); let h = i32(P.h);
     let inside = id.x < P.w && id.y < P.h && t < P.t;
@@ -55,7 +56,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                 sx = clamp(x0 + i % i32(TS), 0, w - 1);
                 sy = refl(y0 - r + i / i32(TS), h);
             }
-            tile[i] = val(base, t, sx, sy);
+            tile[i] = val(base, tl, sx, sy);
         }
         workgroupBarrier();
         if (!inside) { return; }
@@ -67,7 +68,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
             let o = i32(lid.y) * i32(TS) + i32(lid.x);
             for (var j = 0; j <= 2 * r; j++) { a += kern[u32(j)] * tile[o + j * i32(TS)]; }
         }
-        dst[(t * P.h + id.y) * P.w + id.x] = a;
+        dst[(tl * P.h + id.y) * P.w + id.x] = a;
         return;
     }
     if (!inside) { return; }
@@ -75,7 +76,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
     for (var j = -r; j <= r; j++) {
         var sx = x; var sy = y;
         if (P.axis == 0u) { sx = refl(x + j, w); } else { sy = refl(y + j, h); }
-        a += kern[u32(j + r)] * val(base, t, sx, sy);
+        a += kern[u32(j + r)] * val(base, tl, sx, sy);
     }
-    dst[(t * P.h + id.y) * P.w + id.x] = a;
+    dst[(tl * P.h + id.y) * P.w + id.x] = a;
 }

@@ -36,6 +36,7 @@ var<workgroup> g_wt: array<vec2<f32>, 128>;    // (luma, chroma) weight; 0 = ref
 fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>,
         @builtin(local_invocation_index) li: u32) {
     let x = i32(id.x); let y = i32(id.y); let t = id.z + P.pad3;  // pad3: first frame of this batch
+    let tl = t - P.lt0;     // its place in the per-batch buffers (light, blur temporaries)
     let nk = 2u * P.tr;
     // Blocks under this cell: (bx0 + i, by0 + j) for i, j in 0..2.
     let bx0 = i32(wid.x); let by0 = i32(wid.y);
@@ -99,7 +100,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
         acc_l += ww * vl[b] / nl[b];
     }
     for (var p = 0u; p < 3u; p++) {
-        let o = ((t * 3u + p) * P.h + id.y) * P.w + id.x;
+        let o = ((tl * 3u + p) * P.h + id.y) * P.w + id.x;
         strong[o] = acc_s[p];
         light[o] = acc_l[p];
     }
