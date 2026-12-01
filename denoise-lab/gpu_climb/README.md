@@ -94,7 +94,9 @@ it for this repository before committing.
 
 **M1 MacBook.** Done on an M1 Pro: see "GPU speed climb on an M1 Pro MacBook" in
 `records/speed_log.md`. Metal zero-copy and a bigger working set are now on by default there, giving
-0.028 s/MP at 1080p and 0.032 at 4K. The notes below are the original plan.
+0.027 s/MP at 1080p and 0.030 at 4K after the Nvidia work was merged and re-measured. Watch for
+shader changes that help one vendor and cost another: two from the Nvidia climb slowed the Mac and
+are now chosen per backend. The notes below are the original plan.
 Like the Intel laptop, the M1 shares one memory between CPU and GPU, so the copies
 are pure overhead and the lessons from Intel mostly apply. wgpu runs on Metal there.
 - The zero-copy option described below is Vulkan-only, so on the Mac the code silently uses the

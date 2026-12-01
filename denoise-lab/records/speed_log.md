@@ -165,3 +165,25 @@ machine's memory. Tiling changes the output slightly; the quality guard moved by
 `GIGDENOISE_MEM_MB` overrides the budget.
 
 Remaining time at 4K: search 62 %, averaging 20 %, blurs 10 %, copies none.
+
+### After merging the RTX 2070 SUPER work (re-measured on the same M1 Pro)
+
+The merged code was 12 % slower here at 1080p and 5 % at 4K than the Mac's own last build, measured
+by alternating the two builds. Two of the Nvidia changes cost time on Metal:
+
+- The search's workgroup-memory patch is switched off away from Nvidia, but the shader still declared
+  it (about 5 KB), and Metal reserves declared workgroup memory whether it is used or not. That made
+  the search 14 % slower. It is now declared with one element when unused. Turning the patch on
+  (`GIGDENOISE_SEARCH_TILE=1`) was 6 % slower at 1080p and no faster at 4K.
+- Reading each vector once for all three planes made the averaging about 10 % slower here (the reverse
+  of Nvidia). The per-plane shader is kept as `degrain_planes.wgsl` and used by default on Metal;
+  `GIGDENOISE_DEGRAIN=planes/once` overrides it.
+
+The rest carries over without loss. One-frame batching of the end stages was within noise of a single
+batch (`GIGDENOISE_BATCH_FRAMES=13`), because with zero copy there is nothing to overlap. 16x4 search
+workgroups were 2-3 % faster at 1080p and up to 5 % at 4K in three interleaved comparisons, so Metal now
+uses them too. Output is identical to the Mac's earlier build throughout.
+
+Result: GPU 0.0272 (17.7 frames/s) at 1080p and 0.0301 (4.0 frames/s) at 4K, against Rust CPU 0.045
+and 0.053.
+
