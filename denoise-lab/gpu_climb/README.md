@@ -103,19 +103,26 @@ results back on several threads and reused GPU buffers between pieces and calls 
 `GIGDENOISE_DBG=1` prints where each piece's time goes; `GIGDENOISE_COPY_THREADS` and
 `GIGDENOISE_POOL=0` override the new choices. The buffer pool applies on every GPU (and should
 help the Mac too, since it also avoids wgpu's zero-fill); it hasn't been measured there.
-On the Mac, re-measure the averaging with `GIGDENOISE_DEGRAIN=once` against the default
-(`degrain_planes.wgsl`): the per-plane shader was chosen there before the sample sharing existed,
-and the new `degrain.wgsl` reads up to four times fewer reference pixels.
+(On the Mac the sample-sharing `degrain.wgsl` turned out slower; Metal has its own averaging
+shader, `degrain_px.wgsl`, described below.)
 
 Windows setup notes: the build needs the Visual Studio C++ build tools and a python.org Python
 (an MSYS Python, such as Inkscape's on PATH, won't do). If git has no identity on a new machine, set
 it for this repository before committing.
 
 **M1 MacBook.** Done on an M1 Pro: see "GPU speed climb on an M1 Pro MacBook" in
-`records/speed_log.md`. Metal zero-copy and a bigger working set are now on by default there, giving
-0.027 s/MP at 1080p and 0.030 at 4K after the Nvidia work was merged and re-measured. Watch for
-shader changes that help one vendor and cost another: two from the Nvidia climb slowed the Mac and
-are now chosen per backend. The notes below are the original plan.
+`records/speed_log.md`. Metal zero-copy and a bigger working set are on by default there, and a
+fifth session tuned the search and averaging shaders for Apple's GPU: 0.0092 s/MP at 1080p (about
+52 frames a second) and 0.0117 at 4K (about 10). There, unlike on Nvidia, the shaders are limited by
+the number of instructions issued, and a load costs about as much as a few arithmetic operations
+even when it hits the cache. So the Metal choices cut instructions: integer SADs on the packed
+bytes, reference rows read in pairs of words, and an averaging shader (`degrain_px.wgsl`) that
+works its weights out once per workgroup and reads all three planes of a sample in one 16-byte
+load. `GIGDENOISE_SEARCH_INT=0/1` and `GIGDENOISE_DEGRAIN=px/once` override them, and both are
+untried on Intel and Nvidia, where they may help too (Arc is also an integrated GPU).
+`GIGDENOISE_WGSL_DIR=path` loads `<path>/<stage>.wgsl` in place of a built-in shader, for trying
+variants without rebuilding. Watch for shader changes that help one vendor and cost another:
+several have, and are chosen per backend in `gpu/src/lib.rs`. The notes below are the original plan.
 Like the Intel laptop, the M1 shares one memory between CPU and GPU, so the copies
 are pure overhead and the lessons from Intel mostly apply. wgpu runs on Metal there.
 - The zero-copy option described below is Vulkan-only, so on the Mac the code silently uses the

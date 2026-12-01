@@ -326,3 +326,81 @@ Buffer reuse carries over: 1080p 0.0192 without it (`GIGDENOISE_POOL=0`) against
 faster, identical output. 4K is unchanged at about 0.023, within its noise. The threaded read-back does
 nothing here, because Metal writes the results straight into numpy. Current figures: about 0.018 at
 1080p (27 frames a second) and 0.021-0.023 at 4K (about 4.4).
+
+### Fifth session: Metal-specific search and averaging shaders (same M1 Pro)
+
+Shader times from `gpu_climb/search_time.py` (13-frame 1080p benchmark clip, median of 3-5 profiled
+runs, about 2 % noise for the search and 5-10 % for the averaging); whole-run figures from
+`climb.py`, alternating the two settings being compared. Every kept change passes the quality guard
+(within 0.001 dB of `base`).
+
+What limits these shaders on the M1 Pro is the number of instructions issued, not memory. Three
+measurements showed it. Four extra loads per SAD row of cached data (44 % more loads) made the
+search 45 % slower. A second, unused copy of the integer SAD arithmetic made it 22 % slower. In the
+averaging, dropping two of the three sample loads cut 68 ms to 47. Loads that hit the cache cost
+about as much as several arithmetic operations, and so do the selects needed to line words up.
+
+The search (full-resolution level; coarser levels in brackets):
+
+| Round | Change | Search, 1080p | Result |
+|---|---|---|---|
+| start | as handed over | 194 ms (18-19) | |
+| 25 | one call site for the SAD (candidates from a small state machine) | 193 | undone: code size isn't the limit |
+| 26 | constant divisor in the 16x16 SAD's early-exit test | 194 | undone |
+| 27 | integer SADs on the packed bytes: per-byte \|a-b\| for four bytes at once with 32-bit operations, summed in two 16-bit lanes | 136 | kept, quality within 0.002 dB |
+| 28 | cheaper per-byte \|a-b\| (13 operations a word instead of 17) | 133 | kept |
+| 29 | early-exit test every fourth row | 140 | undone |
+| 30 | reference rows read as vec4s (two loads and 11 selects a row) | 123; current rows too: 143 | ref only, superseded by 31 |
+| 31 | reference rows read in pairs of words (three loads, five selects) | 111 (13-14) | kept with 27-28 |
+| 32 | current block held in 16 private vec4s | 139 | undone |
+| 33 | separate loops for odd and even reference words (no select) | 199 | undone |
+| 34 | one-pass neighbour sums (round 15) back on, with integer sums | 108 → 96 | kept, identical output |
+| 35 | the same pass also keeping the diagonal sums; or reading its rows in pairs | 124-132; 101-107 | undone |
+| 36 | constant arrays in the candidate loops replaced by arithmetic | no change | undone |
+| 37 | skipping duplicate predictors without the tried-vector list | 100 vs 101 | undone (within noise) |
+| 38 | workgroup shapes 16x4, 8x8, 32x2, 8x4, 16x8, 32x1 | 98-102 | 16x4 stays |
+
+The averaging:
+
+| Round | Change | Averaging, 1080p | Result |
+|---|---|---|---|
+| start | `degrain_planes.wgsl` as handed over | 125-133 ms | |
+| 39 | each reference's vector and SAD read once for all three planes, into plain variables (not arrays), two weights instead of three | 76 | kept, output within 1.2e-7 |
+| 40 | vectors and weights worked out once per 8x8 workgroup into workgroup memory | 67 | kept |
+| 41 | planes stored a pixel at a time (Y, U, V, unused), one 16-byte read per sample | 53-58 | kept |
+| 42 | blocks with the same vector share their samples (branches uniform across the workgroup) | 62-67 vs 54-59 | undone |
+| 43 | two pixels per thread (8x4 threads per cell) | 54-57 vs 57-60 | undone (within noise) |
+
+Rounds 39-41 are `degrain_px.wgsl`, which replaces `degrain_planes.wgsl` on Metal. On the quality
+guard's scenes A, B and C it takes 57, 59 and 54 ms, against 183, 149 and 164 for `degrain.wgsl`.
+Round 42's first version compared vectors stored as floats with `==`. Small integers stored that way
+are denormals, which Metal flushes to zero, so different vectors compared equal and the output moved
+by 0.04. Compare such values with `bitcast` back to integers.
+
+Whole run, alternating builds or settings:
+
+| Step | 1080p | 4K |
+|---|---|---|
+| start (two runs) | 0.0151-0.0153 | 0.019-0.022 |
+| rounds 27-31 | 0.0114-0.0119 | 0.0145-0.0153 |
+| round 34 (off → on) | 0.0120 → 0.0115 | 0.0154 → 0.0150 |
+| rounds 39-41 (per-plane shader → `degrain_px`) | 0.0115 → 0.0091 | 0.0153 → 0.0126 |
+
+Final `bench_laptop.py`: GPU 0.0092 at 1080p (52.6 frames a second) and 0.0117 at 4K (10.3), against
+Rust CPU 0.048 and 0.079 on the same Mac: 5.2x and 6.7x.
+
+Notes:
+- All of these are Metal-only choices in `gpu/src/lib.rs`: `GIGDENOISE_SEARCH_INT=0/1` switches
+  rounds 27-34, and `GIGDENOISE_DEGRAIN=px/once` switches the averaging, so both can be tried on
+  Intel and Nvidia. The other platforms' shader paths give bit-identical output to before, checked
+  by building the previous commit and running both with the Nvidia settings on this Mac.
+- Two changes reach every platform but don't change output: brightness rows are padded to an even
+  number of words (no change at 1080p or 4K), and the planner now allows 16 bytes per pixel-frame
+  for the largest buffer, since the Metal planes buffer is 16 (it was 12). It still plans by the
+  96-byte working set everywhere tried.
+- `GIGDENOISE_WGSL_DIR=path` loads `<path>/<stage>.wgsl` in place of a built-in shader, for trying
+  variants without rebuilding.
+- Remaining time at 1080p (`profile.py`): search 29 %, averaging 26 %, blurs 22 %, forward
+  transform 10 %, final mix 6 %. The blurs (four one-axis passes over one plane per frame) are now
+  nearly as large as the averaging and haven't been tuned for Metal.
+
