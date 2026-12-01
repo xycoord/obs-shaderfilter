@@ -173,7 +173,8 @@ impl Gpu {
             && info.backend == wgpu::Backend::Metal
             && std::env::var_os("GIGDENOISE_IMPORT").is_none_or(|v| v != "0");
         // Averaging: degrain_px.wgsl, with the planes stored a pixel at a time, on Metal (2.5x
-        // faster than degrain.wgsl on an M1 Pro); degrain.wgsl elsewhere. GIGDENOISE_DEGRAIN=px/once
+        // faster than degrain.wgsl on an M1 Pro); degrain.wgsl elsewhere (on an RTX 2070 SUPER
+        // degrain_px was 41 ms against 31, and its forward pass 6.6 against 5.1). GIGDENOISE_DEGRAIN=px/once
         // overrides.
         let planes_px = std::env::var("GIGDENOISE_DEGRAIN").map(|v| v == "px").unwrap_or(info.backend == wgpu::Backend::Metal);
         // Blurs: blur_win.wgsl (and blur4.wgsl, see run()) on Metal, where they took blur + hp2 from
@@ -216,6 +217,8 @@ impl Gpu {
                 });
             // degrain.wgsl shares one 8x8 cell's block vectors across its workgroup.
             let shape = if name == "degrain" { (8, 8) } else { shape };
+            // blur.wgsl's workgroup-memory strip is laid out for 16x16 workgroups.
+            let shape = if name == "blur" && !blur_win { (16, 16) } else { shape };
             wg.insert(name, shape);
             // The search's current-frame patch in workgroup memory (see search.wgsl): Nvidia only
             // by default. GIGDENOISE_SEARCH_TILE=0/1 overrides.
@@ -223,9 +226,10 @@ impl Gpu {
             let cur_tile = std::env::var("GIGDENOISE_SEARCH_TILE").map(|v| v == "1").unwrap_or(nv);
             // Integer SADs on the packed bytes and reference rows read in pairs of words (see
             // search.wgsl), and with them the one-pass neighbour sums back on: search 50 % faster
-            // on an M1 Pro, untried elsewhere, so Metal only.
+            // on an M1 Pro and 15 % on an RTX 2070 SUPER (47 -> 40 ms at 1080p; whole run 3-9 %,
+            // quality and real-footage gain unchanged); untried on Intel, so Metal and Nvidia only.
             // GIGDENOISE_SEARCH_INT=0/1 overrides.
-            let search_int = std::env::var("GIGDENOISE_SEARCH_INT").map(|v| v == "1").unwrap_or(info.backend == wgpu::Backend::Metal);
+            let search_int = std::env::var("GIGDENOISE_SEARCH_INT").map(|v| v == "1").unwrap_or(info.backend == wgpu::Backend::Metal || nv);
             let desc = wgpu::ShaderModuleDescriptor {
                 label: Some(name),
                 source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}")
@@ -696,6 +700,7 @@ pub fn run(
     let (bkv1, bkv2) = (gpu.storage(bytemuck::cast_slice(&kern_vec4(&k1))), gpu.storage(bytemuck::cast_slice(&kern_vec4(&k2))));
     let one = t_len * h * w;
     let (ta, tb, energy) = (gpu.empty(one), gpu.empty(one), gpu.empty(one));
+    let nosub = gpu.empty(1); // blur.wgsl's unused fourth input
     // 4-6 run on the output frames in batches: while the GPU works on one batch, the previous
     // one is copied back into `out`, so the copying hides behind the computing.
     // One frame a batch was best on an RTX 2070 SUPER (two about the same at 1080p, 10 % slower at
@@ -753,31 +758,33 @@ pub fn run(
         // 4. averaging
         gpu.dispatch(&mut e, "degrain", &p, &[&b_planes, &b_lookup, &fvx, &fvy, &fsad, &b_strong, &b_light], ww, hh, nf);
         // 5. texture energy of the light brightness plane
-        // hp: write (light - blur)^2 (blur_win.wgsl only, which binds the light planes too).
-        let blur = |e: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, stride: u32, kern: &wgpu::Buffer, r: usize, axis: u32, hp: bool, dst: &wgpu::Buffer| {
+        // hp: write (light - blurred)^2 instead of the blur (blur_win.wgsl and blur4.wgsl, which
+        // bind the light planes). sub: Some(b) blurs (src - b)^2 instead of src (blur.wgsl).
+        let blur = |e: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, stride: u32, kern: &wgpu::Buffer, r: usize, axis: u32,
+                    hp: bool, dst: &wgpu::Buffer, sub: Option<&wgpu::Buffer>| {
             let mut q = p;
-            q.radius = r as u32; q.axis = axis; q.pad1 = stride; q.pad2 = 0; q.pad4 = hp as u32;
-            let (nx, ny) = if axis == 0 { (ww.div_ceil(gpu.blur_n), hh) } else { (ww, hh.div_ceil(gpu.blur_n)) };
+            q.radius = r as u32; q.axis = axis; q.pad1 = stride; q.pad2 = 0; q.pad4 = (hp || sub.is_some()) as u32;
             if blur4 {
                 let kv = if std::ptr::eq(kern, &bk1) { &bkv1 } else { &bkv2 };
                 gpu.dispatch(e, if axis == 0 { "blur4x" } else { "blur4y" }, &q, &[src, kern, dst, &b_light, kv], ww / 4, if axis == 0 { hh } else { hh.div_ceil(4) }, nf);
             } else if gpu.blur_win {
+                let (nx, ny) = if axis == 0 { (ww.div_ceil(gpu.blur_n), hh) } else { (ww, hh.div_ceil(gpu.blur_n)) };
                 gpu.dispatch(e, "blur", &q, &[src, kern, dst, &b_light], nx, ny, nf);
             } else {
-                gpu.dispatch(e, "blur", &q, &[src, kern, dst], nx, ny, nf);
+                gpu.dispatch(e, "blur", &q, &[src, kern, dst, sub.unwrap_or(&nosub)], ww, hh, nf);
             }
         };
-        blur(&mut e, &b_light, 3, &bk1, k1.len() / 2, 0, false, &ta);
+        blur(&mut e, &b_light, 3, &bk1, k1.len() / 2, 0, false, &ta, None);
         if gpu.blur_win {
-            blur(&mut e, &ta, 1, &bk1, k1.len() / 2, 1, true, &tb);
-            blur(&mut e, &tb, 1, &bk2, k2.len() / 2, 0, false, &ta);
-            blur(&mut e, &ta, 1, &bk2, k2.len() / 2, 1, false, &energy);
+            // (light - blurred)^2 is formed as the first blur's y pass writes it
+            blur(&mut e, &ta, 1, &bk1, k1.len() / 2, 1, true, &tb, None);
+            blur(&mut e, &tb, 1, &bk2, k2.len() / 2, 0, false, &ta, None);
         } else {
-            blur(&mut e, &ta, 1, &bk1, k1.len() / 2, 1, false, &tb);
-            gpu.dispatch(&mut e, "hp2", &p, &[&b_light, &tb, &ta], ww, hh, nf);
-            blur(&mut e, &ta, 1, &bk2, k2.len() / 2, 0, false, &tb);
-            blur(&mut e, &tb, 1, &bk2, k2.len() / 2, 1, false, &energy);
+            blur(&mut e, &ta, 1, &bk1, k1.len() / 2, 1, false, &tb, None);
+            // (light - blurred)^2 is formed while loading the next blur (it was the separate hp2 pass)
+            blur(&mut e, &b_light, 3, &bk2, k2.len() / 2, 0, false, &ta, Some(&tb));
         }
+        blur(&mut e, &ta, 1, &bk2, k2.len() / 2, 1, false, &energy, None);
         // 6. mix and inverse, for output frames a..b
         let mut q = base;
         q.pad3 = a as u32;

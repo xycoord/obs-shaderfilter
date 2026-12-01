@@ -257,6 +257,40 @@ Windows can then move the other process's idle memory out. On Windows the driver
 process use more than is physically free (it pages other processes out), so the cap is gentler
 than nvidia-smi's free figure; on Linux, where over-allocating fails instead, it matters more.
 
+### The M1 Pro's Metal shaders tried on the RTX 2070 SUPER (2026-12-01)
+
+Stage times from `search_time.py` (median of 3, two alternating rounds each):
+
+| Option | Stage, 1080p | Result |
+|---|---|---|
+| integer-SAD search (`GIGDENOISE_SEARCH_INT=1`, rounds 27-34) | full-resolution search 47.0 / 46.8 → 39.9 / 39.9 ms | kept on Nvidia |
+| `degrain_px.wgsl` (`GIGDENOISE_DEGRAIN=px`, rounds 39-41) | averaging 31.2 / 30.4 → 40.8 / 40.9 ms; forward 5.1 → 6.6 ms (pixel-at-a-time planes) | stays Metal-only |
+
+Integer search, whole run back to back: 1080p 0.0065-0.0066 → 0.0062-0.0064, 4K 0.0074-0.0079 →
+0.0072. Quality guard within 0.001 dB of base; real-footage gain on the Ann Lui items +6.714 dB
+against +6.705; real 4K windows 17.1-19.0 fps against 16.2-18.5. It is now the default on Nvidia
+as well as Metal (Intel still untried). Final `bench_laptop.py`: GPU 0.0062 at 1080p (78 frames a
+second) and 0.0069 at 4K (17.5), against Rust CPU 0.037 and 0.037.
+
+### Blurs (2026-12-01, RTX 2070 SUPER)
+
+`search_time.py --stage blur` (four one-axis passes per frame) and `--stage hp2`, 1080p:
+
+| Change | Blurs + hp2, 1080p | 4K blurs | Result |
+|---|---|---|---|
+| start | 17.8 + 1.7 ms | 65 ms | |
+| each 16x16 workgroup loads its strip (16 lines plus the radius each side) into workgroup memory once; taps summed from it in the same order | 12.7 + 1.7 | 42.5 | kept, identical output |
+| (light - blurred)^2 formed while loading the third blur, so the hp2 pass is gone | 12.4 | | kept, identical output |
+
+### Where a real file's time would go (2026-12-01, this PC, 4K 10-bit 4:2:2 HEVC from the R50 V)
+
+ffmpeg on 240 frames of C029: CPU decode 58 fps (62 with the lab's conversion to 16-bit RGB);
+the 2070 SUPER can't decode 4:2:2 HEVC (ffmpeg fell back to the CPU); ProRes 422 HQ encode on the
+CPU 17.5 fps; 10-bit HEVC encode on NVENC 53 fps (4:2:0 only). The lab's numpy colour conversions
+take 1.8 s per 4K frame into DWG/DI and 1.6 s back to C-Log3 (one thread), so a file tool must do
+them on the GPU. The GPU denoise itself is about 17.5 fps at 4K; real time at 23.976 fps needs
+0.0050 s/MP, about 1.4x faster than now.
+
 ### Real-footage check (2026-12-01, RTX 2070 SUPER)
 
 The tuning set's real clips aren't on this PC, so equivalent items were built with
@@ -479,6 +513,10 @@ Notes:
   `GIGDENOISE_BLUR4=0` turns off the vec4 shader. Other platforms keep `blur.wgsl` and `hp2.wgsl`
   unchanged, so their output and speed are as before. Both new shaders are untried on Intel and
   Nvidia.
+- The RTX 2070 SUPER session's `blur.wgsl` (each 16x16 workgroup loads its strip into workgroup
+  memory, (light - blurred)^2 formed while loading the second blur), merged afterwards, takes 54 ms
+  here against 24 for `blur4.wgsl` in the same profile, with the same output, so Metal keeps
+  `blur4.wgsl`.
 - Round 48's y pass was twice as slow as round 44's with 64- or 128-thread workgroups and as fast
   with any 256-thread shape. The x pass and the other stages didn't care. A likely reason is that the
   Metal compiler gives each thread more registers when the workgroup is smaller, so fewer threads
