@@ -375,13 +375,14 @@ def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb):
     """Tiles and frame windows for gpu_blend: the split that processes the fewest pixels in all
     (tile margins and each window's tr frames of context each side are extra work), with a
     window's working set (about 96 bytes per pixel per frame) inside mem_mb and its largest
-    buffer (12 bytes per pixel per frame) inside the device's binding limit."""
+    buffer (16 bytes per pixel per frame: the colour planes as stored on Metal) inside the device's
+    binding limit."""
     best = None
     for ny in range(1, 9):
         for nx in range(1, 9):
             th_, tw_ = -(-h // ny), -(-w // nx)
             px = (th_ + (2 * margin if ny > 1 else 0)) * (tw_ + (2 * margin if nx > 1 else 0))
-            frames_fit = int(min(mem_mb * 2 ** 20 / (96 * px), max_binding_mb * 2 ** 20 / (12 * px)))
+            frames_fit = int(min(mem_mb * 2 ** 20 / (96 * px), max_binding_mb * 2 ** 20 / (16 * px)))
             if frames_fit < min(t_len, 2 * tr + 1):
                 continue
             span = t_len if frames_fit >= t_len else frames_fit - 2 * tr

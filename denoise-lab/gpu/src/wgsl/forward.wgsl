@@ -1,7 +1,9 @@
 @group(0) @binding(1) var<storage, read> src: array<f32>;          // [T][H][W][3] DWG/DI
 @group(0) @binding(2) var<storage, read> tab: array<f32>;          // [3][fwd_n]
 @group(0) @binding(3) var<storage, read> mat: array<f32>;          // [3][3]
-@group(0) @binding(4) var<storage, read_write> planes: array<f32>; // [T][3][H][W]
+@group(0) @binding(4) var<storage, read_write> planes: array<f32>; // [T][3][H][W], or [T][H][W][4] with PLANES_PX
+// PLANES_PX (set at load time): planes stored a pixel at a time, for degrain_px.wgsl.
+const PLANES_PX: bool = false;
 @group(0) @binding(5) var<storage, read_write> lum0: array<f32>;   // [T][H][W]
 
 @compute @workgroup_size(8, 8, 1)
@@ -19,7 +21,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let plane = P.w * P.h;
     for (var p = 0u; p < 3u; p++) {
         let z = mat[p * 3u] * v[0] + mat[p * 3u + 1u] * v[1] + mat[p * 3u + 2u] * v[2];
-        planes[(t * 3u + p) * plane + y * P.w + x] = z;
+        if (PLANES_PX) { planes[pix * 4u + p] = z; } else { planes[(t * 3u + p) * plane + y * P.w + x] = z; }
         if (p == 0u) { lum0[pix] = z; }
     }
 }

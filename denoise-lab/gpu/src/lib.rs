@@ -49,6 +49,8 @@ pub struct Gpu {
     host: Option<HostImport>,
     /// Metal: wrap program memory with newBufferWithBytesNoCopy (shared CPU/GPU memory).
     metal_import: bool,
+    /// The colour planes stored a pixel at a time (Y, U, V, unused) for degrain_px.wgsl.
+    planes_px: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pub adapter_name: String,
@@ -137,9 +139,10 @@ impl Gpu {
         let metal_import = cfg!(target_os = "macos")
             && info.backend == wgpu::Backend::Metal
             && std::env::var_os("GIGDENOISE_IMPORT").is_none_or(|v| v != "0");
-        // Averaging: per-plane reads of the vectors were about 10 % faster on an M1 Pro, one read for
-        // all planes 15 % faster on an RTX 2070 SUPER. GIGDENOISE_DEGRAIN=planes/once overrides.
-        let degrain_planes = std::env::var("GIGDENOISE_DEGRAIN").map(|v| v == "planes").unwrap_or(info.backend == wgpu::Backend::Metal);
+        // Averaging: degrain_px.wgsl, with the planes stored a pixel at a time, on Metal (2.5x
+        // faster than degrain.wgsl on an M1 Pro); degrain.wgsl elsewhere. GIGDENOISE_DEGRAIN=px/once
+        // overrides.
+        let planes_px = std::env::var("GIGDENOISE_DEGRAIN").map(|v| v == "px").unwrap_or(info.backend == wgpu::Backend::Metal);
         let mut pipes = std::collections::HashMap::new();
         let mut wg = std::collections::HashMap::new();
         for (name, src) in [
@@ -147,7 +150,7 @@ impl Gpu {
             ("down", include_str!("wgsl/down.wgsl")),
             ("search", include_str!("wgsl/search.wgsl")),
             ("pack", include_str!("wgsl/pack.wgsl")),
-            ("degrain", if degrain_planes { include_str!("wgsl/degrain_planes.wgsl") } else { include_str!("wgsl/degrain.wgsl") }),
+            ("degrain", if planes_px { include_str!("wgsl/degrain_px.wgsl") } else { include_str!("wgsl/degrain.wgsl") }),
             ("blur", include_str!("wgsl/blur.wgsl")),
             ("hp2", include_str!("wgsl/hp2.wgsl")),
             ("final", include_str!("wgsl/final.wgsl")),
@@ -186,6 +189,7 @@ impl Gpu {
                     .replace("const WX: u32 = 8u;", &format!("const WX: u32 = {}u;", shape.0))
                     .replace("const WY: u32 = 8u;", &format!("const WY: u32 = {}u;", shape.1))
                     .replace("const CUR_TILE: bool = false;", &format!("const CUR_TILE: bool = {cur_tile};"))
+                    .replace("const PLANES_PX: bool = false;", &format!("const PLANES_PX: bool = {planes_px};"))
                     // Without the patch, declare no workgroup memory: Metal reserves it even when unused.
                     .replace("var<workgroup> tile: array<u32, TW * TH>;", if cur_tile { "var<workgroup> tile: array<u32, TW * TH>;" } else { "var<workgroup> tile: array<u32, 1>;" })
                     // On Metal the search skips its tried-vector list (a dynamically indexed private
@@ -226,7 +230,7 @@ impl Gpu {
             });
             pipes.insert(name, pipe);
         }
-        Ok(Gpu { max_binding, discrete_mem, wg, host, metal_import, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
+        Ok(Gpu { max_binding, discrete_mem, wg, host, metal_import, planes_px, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
     }
 
     /// A storage buffer holding `bytes`, at least one word long: a binding can't be empty, which a
@@ -529,7 +533,7 @@ pub fn run(
     let b_pairs = gpu.storage(bytemuck::cast_slice(&pairs));
     let b_lookup = gpu.storage(bytemuck::cast_slice(&lookup));
     let plane_words = t_len * 3 * h * w;
-    let b_planes = gpu.empty(plane_words);
+    let b_planes = gpu.empty(if gpu.planes_px { t_len * 4 * h * w } else { plane_words });
 
     // 1. forward transform (+ level-0 brightness). A copied-in input goes up one frame at a time,
     // each frame's transform submitted as soon as it is written, so the GPU works on one frame
