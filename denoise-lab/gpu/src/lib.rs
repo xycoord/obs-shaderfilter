@@ -135,6 +135,9 @@ impl Gpu {
         let metal_import = cfg!(target_os = "macos")
             && info.backend == wgpu::Backend::Metal
             && std::env::var_os("GIGDENOISE_IMPORT").is_none_or(|v| v != "0");
+        // Averaging: per-plane reads of the vectors were about 10 % faster on an M1 Pro, one read for
+        // all planes 15 % faster on an RTX 2070 SUPER. GIGDENOISE_DEGRAIN=planes/once overrides.
+        let degrain_planes = std::env::var("GIGDENOISE_DEGRAIN").map(|v| v == "planes").unwrap_or(info.backend == wgpu::Backend::Metal);
         let mut pipes = std::collections::HashMap::new();
         let mut wg = std::collections::HashMap::new();
         for (name, src) in [
@@ -142,19 +145,19 @@ impl Gpu {
             ("down", include_str!("wgsl/down.wgsl")),
             ("search", include_str!("wgsl/search.wgsl")),
             ("pack", include_str!("wgsl/pack.wgsl")),
-            ("degrain", include_str!("wgsl/degrain.wgsl")),
+            ("degrain", if degrain_planes { include_str!("wgsl/degrain_planes.wgsl") } else { include_str!("wgsl/degrain.wgsl") }),
             ("blur", include_str!("wgsl/blur.wgsl")),
             ("hp2", include_str!("wgsl/hp2.wgsl")),
             ("final", include_str!("wgsl/final.wgsl")),
         ] {
             // Workgroup shape (threads across, down). The motion search's 16x4 was 13-14 % faster
-            // than 8x8 on an RTX 2070 SUPER; 8x8 was best on Intel Arc 130V.
+            // than 8x8 on an RTX 2070 SUPER and 2-3 % on an M1 Pro; 8x8 was best on Intel Arc 130V.
             // GIGDENOISE_WG_<stage>="x,y" overrides, for measuring.
             let nv = info.vendor == 0x10de;
             let shape: (u32, u32) = std::env::var(format!("GIGDENOISE_WG_{name}")).ok()
                 .and_then(|v| { let (a, b) = v.split_once(',')?; Some((a.parse().ok()?, b.parse().ok()?)) })
                 .unwrap_or(match name {
-                    "search" if nv => (16, 4),
+                    "search" if nv || info.backend == wgpu::Backend::Metal => (16, 4),
                     _ => (8, 8),
                 });
             wg.insert(name, shape);
@@ -167,7 +170,9 @@ impl Gpu {
                     .replace("@workgroup_size(8, 8, 1)", &format!("@workgroup_size({}, {}, 1)", shape.0, shape.1))
                     .replace("const WX: u32 = 8u;", &format!("const WX: u32 = {}u;", shape.0))
                     .replace("const WY: u32 = 8u;", &format!("const WY: u32 = {}u;", shape.1))
-                    .replace("const CUR_TILE: bool = false;", &format!("const CUR_TILE: bool = {cur_tile};")).into()),
+                    .replace("const CUR_TILE: bool = false;", &format!("const CUR_TILE: bool = {cur_tile};"))
+                    // Without the patch, declare no workgroup memory: Metal reserves it even when unused.
+                    .replace("var<workgroup> tile: array<u32, TW * TH>;", if cur_tile { "var<workgroup> tile: array<u32, TW * TH>;" } else { "var<workgroup> tile: array<u32, 1>;" }).into()),
             });
             let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(name),
