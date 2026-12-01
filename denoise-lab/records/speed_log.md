@@ -196,6 +196,31 @@ At 4K the GPU is 0.0101-0.0113: the run is now limited by the CPU copying result
 0.68 s of GPU work), so the 4K figure barely moved this round. Speeding up that copy (several
 threads, or reusing an output array) is the next thing for 4K.
 
+### Fourth session: copies and buffers at 4K (RTX 2070 SUPER)
+
+`GIGDENOISE_DBG=1` now prints, per piece, the upload, the search-to-end time, and the read-back's
+waiting and copying. At the start, each 4K tile spent 210-260 ms copying 650 MB into numpy on one
+thread (about 3 GB/s) against about 325 ms of GPU work, so the copy, not the GPU, set the pace.
+
+| Round | Change | 1080p | 4K | Result |
+|---|---|---|---|---|
+| start | after round 18 | 0.0083 | 0.0101-0.0113 | |
+| 22 | read-back copy on several threads (half the logical CPUs, at most 8; 4 and 8 the same) | 0.0082 | 0.0094 | kept, identical output; copy 80-107 ms per tile |
+| 23 | upload copy on several threads | | | undone: it already ran at about 9 GB/s |
+| 24 | GPU buffers reused across pieces and calls of the same shape | 0.0065 | 0.0070 | kept, identical output |
+
+Round 24. Allocating and freeing a 4K tile's few GB of buffers cost about 30 ms each way, and wgpu
+zero-fills every new buffer on the GPU; with reuse, a 4K tile's search-to-end time fell from 325 to
+262 ms and its whole run from 470 to 336 ms. The pool is used only while every piece of a call has the
+same input and kept shape, so it never holds more than one piece's working set, and it keeps those
+buffers allocated between calls (`GIGDENOISE_POOL=0` turns it off). The 1080p gain comes from
+repeated calls at one size, which is how a video filter calls it; the first call at a new size
+still pays for allocation.
+
+Final `bench_laptop.py`: GPU 0.0064 at 1080p (about 75 frames a second) and 0.0070 at 4K (about
+17), against Rust CPU 0.035 and 0.033: 5.4x and 4.7x. Remaining 4K time per tile: upload about
+72 ms with the GPU mostly idle, then about 262 ms GPU-bound.
+
 ## GPU speed climb on an M1 Pro MacBook (16 GB, Metal, plugged in, Low Power Mode off)
 
 Seconds per megapixel-frame from `gpu_climb/climb.py` (median of 5 runs at 1080p, 3 at 4K). Quality
