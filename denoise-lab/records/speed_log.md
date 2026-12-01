@@ -220,3 +220,12 @@ uses them too. Output is identical to the Mac's earlier build throughout.
 Result: GPU 0.0272 (17.7 frames/s) at 1080p and 0.0301 (4.0 frames/s) at 4K, against Rust CPU 0.045
 and 0.053.
 
+
+### After merging the RTX 2070 SUPER search work (same M1 Pro)
+
+The search rounds 8-16 above carry over well: alternating the Mac's previous build with the merged one
+gave 0.0273 → 0.0207 at 1080p (24 % faster) and 0.0308 → 0.023 at 4K (25 % faster), about 24 and 4.3
+frames a second, with the quality guard passing (within 0.002 dB; the edge padding changes the output
+slightly). Turning the current-frame patch on, or going back to 8x8 search workgroups, moved the
+time by 1-3 % either way across two interleaved runs, which is within the drift here, so the
+defaults stay. The Metal-only averaging choice was not re-checked after this merge.
