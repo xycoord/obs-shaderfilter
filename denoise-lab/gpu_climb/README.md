@@ -156,3 +156,19 @@ matters for integrated GPUs, so it is irrelevant on the 2070.
   check it on real footage with the lab's test set (see `README.md`).
 - Speeds are in seconds per megapixel-frame. A 1080p frame is about 2.07 megapixels, so frames per
   second at 1080p is 0.482 divided by the figure.
+
+## Clip tool and batch-sized buffers (RTX 2070 SUPER session, 2026-12-01)
+
+- `denoise_clip.py` (usage in the main `README.md`) denoises camera clips into editing files:
+  DNxHR HQX on Windows, ProRes 422 HQ on macOS via `prores_videotoolbox`. It was built and tested
+  on the Windows PC (chunked output bit-identical to a whole-clip run, `tests/test_denoise_clip.py`).
+  The macOS ProRes path hasn't been run yet. To check it on the Mac: run `tests/test_denoise_clip.py`,
+  then denoise a short stretch of a real clip (`--start 60 --seconds 10`) and open the result in
+  Resolve next to the camera file.
+- The averaging, blur and output buffers are now batch-sized (`lt0`/`lo0` in Params; the planner
+  budgets 32 bytes per pixel-frame plus 64 once, and takes the planes' real size). This touched
+  `blur_win.wgsl`, `blur4.wgsl` and `degrain_px.wgsl`, which were checked on Vulkan through their
+  switches (bit-identical at 1080p) but not on Metal. At 4K the plan now needs fewer tiles, so the
+  output there changes slightly (tile seams gone).
+- The Mac's integer-SAD search and its blurs are now also the default on Nvidia (both faster there,
+  same quality); `degrain_px.wgsl` was slower on Nvidia, so it stays Metal-only.
