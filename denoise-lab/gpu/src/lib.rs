@@ -202,6 +202,8 @@ impl Gpu {
                 });
             // degrain.wgsl shares one 8x8 cell's block vectors across its workgroup.
             let shape = if name == "degrain" { (8, 8) } else { shape };
+            // blur.wgsl's workgroup-memory strip is laid out for 16x16 workgroups.
+            let shape = if name == "blur" { (16, 16) } else { shape };
             wg.insert(name, shape);
             // The search's current-frame patch in workgroup memory (see search.wgsl): Nvidia only
             // by default. GIGDENOISE_SEARCH_TILE=0/1 overrides.
