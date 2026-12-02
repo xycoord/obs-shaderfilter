@@ -963,3 +963,35 @@ half, whole-number sums inside nbr8/diag4, made no difference (363.3 against 363
 - **Ring sized to the call** rather than at least 36 frames: on the Mac the calls are 24 frames, and a
   36-frame ring would have held half as much again as the planner budgets. A clip's first call is
   shorter (nothing carried), so the second rebuilds the ring once.
+
+### After merging the PC's v210, frame ring and planner work (2026-12-02, M1 Pro)
+
+Merged at eaa91f7 and rebuilt. `tests/test_denoise_clip.py` passes (v210 and planar runs identical to
+a whole-clip run), and `climb.py --vs` against the pre-merge build is identical at 1080p and 4K. The
+synthetic benchmark's speed is unchanged (old and new builds alternated: 1080p 0.196-0.20 s a run,
+4K 0.752-0.756 s either way), as expected: the strips, separate planes and dropped tried-vector list
+are Nvidia or Vulkan changes, and Metal already had the rest.
+
+Clip tool, 20 s of real 4K R50 V C-Log3 from `--start 60`, all with Chrome open:
+
+| Build | fps | peak memory |
+|---|---|---|
+| before the merge (b3f0575) | 7.3, 8.5, 8.7 | 5.4 GB |
+| merged, planar input (`GIGDENOISE_V210=0`) | 8.1 | 5.4 GB |
+| merged, default (v210 input) | 9.9, 9.9, 10.2, 10.3 | 4.7 GB |
+
+So the v210 input is worth about 20 % on the Mac too, and 0.7 GB less memory.
+
+The frame ring doesn't switch on here at 4K: a k = 12 call (24 frames) needs 5.2 GB as one piece
+under the new planner (26 bytes per pixel-frame on Metal), more than the 4 GB budget, so it is cut
+into two column tiles, and the ring only works on calls of one piece. Forcing it on doesn't pay:
+
+- k = 12 as one piece (`GIGDENOISE_MEM_MB=6144`): 8.0 fps with the ring, 5.9 without, peaks of 7 GB
+  and 4-9 GB swapped on this 16 GB Mac.
+- k = 6, one piece within the default budget: 9.2 fps with the ring, 8.5 without (the ring is worth
+  about 8 % where it applies), peak 5.2 GB. k = 8 at 4.6 GB: 8.4 fps, with swapping.
+- k = 12 in two tiles (the default) stays fastest at 10.2 fps.
+
+Kept as merged; nothing changed for Metal. Making the ring work per tile would be needed to use it
+at 4K here, and at about 8 % it's not obviously worth the complication. At 1080p calls are one piece
+and use it already.

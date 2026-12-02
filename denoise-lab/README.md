@@ -45,7 +45,8 @@ to try a short stretch first.
 What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 27 frames a second, faster
 than real time (a minute of 23.976 fps footage in under a minute; it was about 13 on 2026-12-01);
 1080p several times faster. At 4K the GPU denoise is the limit: about 90 % of the time is spent in
-GPU calls, with decoding and encoding running alongside on the CPU. The camera's samples go to the GPU as they are and
+GPU calls, with decoding and encoding running alongside on the CPU. On an M1 Pro MacBook (16 GB), 4K is about
+10 frames a second (2026-12-02). The camera's samples go to the GPU as they are and
 come back as the editing codec's, so the CPU only decodes and encodes. The denoised picture
 matches what `gpu_blend_yuv` gives for the whole clip at once, frame for frame
 (`tests/test_denoise_clip.py`).
