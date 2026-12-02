@@ -1010,3 +1010,25 @@ a little: slow motion in flat areas scores under the threshold and is pinned at 
 is small (2-6 % of a call), so this is a quality choice (favour the zero vector for locked-off
 cameras) rather than a speed-up; left off, for the user to decide. Requiring the coarse level's
 vector to be zero too keeps scene A but loses both the speed and the gain.
+
+### Far references predicted from near ones ("chained" search, council: Opus) (2026-12-02, RTX 2070 SUPER)
+
+Switch `GIGDENOISE_CHAIN=1` (off by default; off is bit-identical). Only the nearest pairs (one frame
+apart) go through the coarse levels. Each farther pair (d frames apart) skips them and is searched at
+full resolution after the d-1 pair of the same frame, trying two extra predictors: that pair's
+vector for the same block, and it scaled by d/(d-1). The pairs go in one dispatch per distance so
+the nearer pair is finished first.
+
+| | coarse levels | full-res search | 4K clip tool (gerry_80s, 480 frames, two runs each) |
+|---|---|---|---|
+| off | 29 ms | 276 ms | 26.6, 26.8 fps |
+| on | 5.1 | 263 | 27.8, 27.8 |
+
+Quality, both guards: synthetic A +0.086 dB overall / +0.099 worst 5 %, B -0.002 / -0.010, C 0
+(passes); static real gain +0.130 dB mean (worst item -0.068). On the three real 4K motion windows
+the middle frame changes by 47.6 dB PSNR over the whole frame (moving areas 45.5-46.2, still
+48.9-49.7). The most-changed blocks sit at frame edges and corners in near-black areas, where the
+coarse levels used to steer the far pairs; the crops show different fine noise and, on C031, a
+slightly different low-level colour pattern in a soft red glow. Nothing structural, and neither
+version looks worse at a glance. Kept as a switch, not the default: a 4 % speed-up that changes
+the output slightly (better on both measures) is the user's call.

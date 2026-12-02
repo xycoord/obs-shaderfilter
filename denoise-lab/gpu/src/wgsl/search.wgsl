@@ -415,8 +415,10 @@ fn was_seen(v: vec2<i32>) -> bool {
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>,
         @builtin(local_invocation_index) li: u32) {
-    let bx = id.x; let by = id.y; let pi = id.z;
-    let cur = slot(pairs[pi * 2u]); let rf = slot(pairs[pi * 2u + 1u]);   // the frames' slots (see slot())
+    // pairs: (current, reference, the pair one frame nearer or none) per pair; a dispatch may cover
+    // pairs from P.pad3 on (lib.rs's GIGDENOISE_CHAIN groups them by distance)
+    let bx = id.x; let by = id.y; let pi = id.z + P.pad3;
+    let cur = slot(pairs[pi * 3u]); let rf = slot(pairs[pi * 3u + 1u]);   // the frames' slots (see slot())
     tile_x0 = i32(wid.x * WX * 8u) - i32(P.offl);
     tile_y0 = i32(wid.y * WY * 8u) - i32(P.offl);
     if (CUR_TILE) {
@@ -448,6 +450,24 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
             if (was_seen(c)) { continue; }
             let s = sad(cur, rf, ox, oy, c.x, c.y, best_s);
             if (s < best_s) { best_s = s; best = c; }
+        }
+    }
+    if (P.pad4 == 1u) {
+        // Seeded from the pair one frame nearer (already searched, this level): its vector for this
+        // block, and that vector scaled to this pair's distance.
+        let pv = pairs[pi * 3u + 2u];
+        if (pv != 0xffffffffu) {
+            let qi = pv * P.nbxl * P.nbyl + by * P.nbxl + bx;
+            let v1 = vec2<i32>(vx[qi], vy[qi]);
+            let d = abs(i32(pairs[pi * 3u + 1u]) - i32(pairs[pi * 3u]));
+            let num = v1 * d;
+            let v2 = (num + sign(num) * ((d - 1) / 2)) / (d - 1);   // rounded, half away from 0
+            for (var k = 0u; k < 2u; k++) {
+                let c = clamp(select(v1, v2, k == 1u), vec2(-lim), vec2(lim));
+                if (was_seen(c)) { continue; }
+                let s = sad(cur, rf, ox, oy, c.x, c.y, best_s);
+                if (s < best_s) { best_s = s; best = c; }
+            }
         }
     }
     let dia = array<vec2<i32>, 4>(vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1));

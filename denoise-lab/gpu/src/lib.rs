@@ -762,20 +762,36 @@ pub fn run(
     // context frames either side are searched only as references. In the clip tool's 24-frame
     // calls with 12 kept, that is 144 pairs instead of 204.
     let ot_frames = match &io { Io::Rgb { out, .. } => out.dim().0, Io::Yuv { oy, .. } => oy.dim().0 };
+    // Each pair is (current frame, reference, the pair one frame nearer on the same side or
+    // u32::MAX). GIGDENOISE_CHAIN=1 (an experiment): pairs ordered by distance, the coarse levels
+    // searched for the nearest pairs only, and each farther pair's full-resolution search seeded
+    // from the nearer pair's vectors instead (search.wgsl, P.pad4).
+    let chain = std::env::var("GIGDENOISE_CHAIN").map(|v| v == "1").unwrap_or(false);
     let mut pairs: Vec<u32> = vec![];
     let mut lookup: Vec<i32> = vec![-1; t_len * 2 * tr];
-    for ti in crop.0..crop.0 + ot_frames {
-        for d in 1..=tr {
-            for (s, side) in [(0usize, -1isize), (1, 1)] {
-                let r = ti as isize + side * d as isize;
-                if r >= 0 && (r as usize) < t_len {
-                    lookup[ti * 2 * tr + 2 * (d - 1) + s] = (pairs.len() / 2) as i32;
-                    pairs.extend([ti as u32, r as u32]);
-                }
+    let mut groups: Vec<(u32, u32)> = vec![];      // with chain: (first pair, pairs) per distance
+    let mut add = |pairs: &mut Vec<u32>, ti: usize, d: usize| {
+        for (s, side) in [(0usize, -1isize), (1, 1)] {
+            let r = ti as isize + side * d as isize;
+            if r >= 0 && (r as usize) < t_len {
+                let prev = if d > 1 { lookup[ti * 2 * tr + 2 * (d - 2) + s] } else { -1 };
+                lookup[ti * 2 * tr + 2 * (d - 1) + s] = (pairs.len() / 3) as i32;
+                pairs.extend([ti as u32, r as u32, if prev >= 0 { prev as u32 } else { u32::MAX }]);
             }
         }
+    };
+    if chain {
+        for d in 1..=tr {
+            let g0 = (pairs.len() / 3) as u32;
+            for ti in crop.0..crop.0 + ot_frames { add(&mut pairs, ti, d); }
+            groups.push((g0, (pairs.len() / 3) as u32 - g0));
+        }
+    } else {
+        for ti in crop.0..crop.0 + ot_frames {
+            for d in 1..=tr { add(&mut pairs, ti, d); }
+        }
     }
-    let npairs = (pairs.len() / 2) as u32;
+    let npairs = (pairs.len() / 3) as u32;
     let fwd_n = (fwd_tab.len() / 3) as u32;
     let inv_n = (inv_tab.len() / 3) as u32;
     let mut base = Params {
@@ -922,7 +938,10 @@ pub fn run(
         }
         let (bsl, offl) = if l == 0 { (16u32, 8u32) } else { (8, 0) };
         let (nbxl, nbyl) = if l == 0 { (nbx, nby) } else { ((wl + 7) / 8, (hl + 7) / 8) };
-        let n = (nbxl * nbyl * npairs) as usize;
+        // with chain, the coarse levels search only the nearest pairs (the first group)
+        let np_l = if chain && l > 0 && !groups.is_empty() { groups[0].1 } else { npairs };
+        if np_l == 0 { continue; }
+        let n = (nbxl * nbyl * np_l) as usize;
         let (bvx, bvy, bsad) = (gpu.empty(n), gpu.empty(n), gpu.empty(n));
         let mut p = base;
         p.wl = wl; p.hl = hl; p.nbxl = nbxl; p.nbyl = nbyl; p.bsl = bsl; p.offl = offl;
@@ -935,7 +954,18 @@ pub fn run(
             None => (&dummy, &dummy),
         };
         // lum twice: as words (binding 1) and as pairs of words (binding 8)
-        gpu.dispatch(&mut enc, "search", &p, &[lum, &b_pairs, cvx, cvy, &bvx, &bvy, &bsad, lum], nbxl, nbyl, npairs);
+        if chain && l == 0 && !groups.is_empty() {
+            // nearest pairs from the coarse levels, then each distance from the one before
+            for (gi, &(g0, gn)) in groups.iter().enumerate() {
+                if gn == 0 { continue; }
+                let mut q = p;
+                q.pad3 = g0; q.npairs = g0 + gn;
+                if gi > 0 { q.has_coarse = 0; q.pad4 = 1; }
+                gpu.dispatch(&mut enc, "search", &q, &[lum, &b_pairs, cvx, cvy, &bvx, &bvy, &bsad, lum], nbxl, nbyl, gn);
+            }
+        } else {
+            gpu.dispatch(&mut enc, "search", &p, &[lum, &b_pairs, cvx, cvy, &bvx, &bvy, &bsad, lum], nbxl, nbyl, np_l);
+        }
         if l == 0 {
             finest = Some((bvx, bvy, bsad));
         } else {
