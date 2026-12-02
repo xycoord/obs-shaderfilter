@@ -190,6 +190,10 @@ after the M1 Pro's" on). What touches Metal, and what to check there:
   the ring stays allocated between calls (it counts as free for the planner, like the pool).
 - **For the Mac to do:** pull, rebuild, run the test, `climb.py --vs` against a saved pre-merge
   output, and time the tool on real 4K (`--start 60 --seconds 20 --timing`) against 7.5-9.3 fps.
+- **Done on the M1 Pro (2026-12-02):** identical output; 4K in the tool 8.5 -> 10 fps and 0.7 GB
+  less memory, from the v210 input. The ring stays off at 4K there (each call is two column tiles in
+  the 4 GB budget; forcing one piece swapped and was slower), so nothing was changed for Metal. See
+  "After merging the PC's v210, frame ring and planner work" in the speed log.
 - **Later the same day:** `final_yuv.wgsl` converts each workgroup row's pixels once into workgroup
   memory (identical output, 54 -> 48 ms a 4K call here; untried on Metal). `GIGDENOISE_CHAIN=1`
   (off by default; identical when off) searches farther frames from the nearer frame's vectors and
