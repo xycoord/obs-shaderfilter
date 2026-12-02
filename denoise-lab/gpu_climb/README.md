@@ -190,6 +190,14 @@ after the M1 Pro's" on). What touches Metal, and what to check there:
   the ring stays allocated between calls (it counts as free for the planner, like the pool).
 - **For the Mac to do:** pull, rebuild, run the test, `climb.py --vs` against a saved pre-merge
   output, and time the tool on real 4K (`--start 60 --seconds 20 --timing`) against 7.5-9.3 fps.
+- **Later the same day:** `final_yuv.wgsl` converts each workgroup row's pixels once into workgroup
+  memory (identical output, 54 -> 48 ms a 4K call here; untried on Metal). `GIGDENOISE_CHAIN=1`
+  (off by default; identical when off) searches farther frames from the nearer frame's vectors and
+  skips their coarse levels: 4 % faster here, passes both quality guards, output changes slightly;
+  worth timing on the Mac, where the search is a bigger share. 16-bit planes were bounded at 4 % of
+  a call here, but would also halve the Mac's frame store in shared memory. Outputs now carry a
+  version stamp in their comment tag. Real-footage guard: `gpu_climb/real_guard.py` (needs the
+  git-ignored `testset/pc_annlui`, PC only for now).
 
 ## Latest from the RTX 2070 SUPER session (2026-12-01): read this first on the Mac
 
