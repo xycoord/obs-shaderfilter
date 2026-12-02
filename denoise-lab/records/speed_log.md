@@ -837,3 +837,46 @@ tool on 20 s of 4K, alternating with input-only v210: 21.2-21.4 fps against 21.4
 20.8-20.9 s either way (the encoder's v210 decoding costs CPU and the smaller read-back was within
 noise; a Node.js install was running in the background, so all five runs were a little slower than
 earlier). Reverted: no gain, and a second output mode to maintain.
+
+### Council on what's next (2026-12-02): four judges, three model families
+
+One brief to Opus, Fable (both Claude), GPT-6.1 Sol (Codex) and Gemini 4 Hydrogen (Antigravity
+CLI), all at high effort, each verified as the model that answered. GPT couldn't read the repository
+(its read-only sandbox rejected commands on Windows), so its ideas were made without the speed log
+and two repeat things already done.
+
+Agreed by all four:
+- Keep the pre-render clip tool as the workflow; don't build a Resolve plugin now. A plugin can't
+  help on Windows (free Resolve there can't decode the camera files, so a transcode is needed
+  anyway), and the engine being wgpu means real interop work (Metal on the Mac is plausible through
+  wgpu-hal; CUDA on Windows means a bridge or a port). OpenFX is the only route that fits (DCTL has no
+  temporal access; a Fuse would be a port into Fusion). If it's ever wanted: first a small diagnostic
+  OpenFX plugin on free 21.2 (Mac first) that checks ±6-frame temporal access, the buffer type
+  offered, colour and memory. Unconfirmed: whether free 21.2 gives third-party plugins ±6 frames (a
+  Resolve 14-era manual called multi-frame access Studio-only), and GPU buffers on Windows.
+- The biggest win in time and storage is denoising only what the edit uses: edit originals (Mac) or
+  proxies (Windows), export an EDL or FCPXML, denoise the used ranges plus handles.
+- Keep the 12 context frames resident on the GPU between calls (a ring), so only the 24 new frames
+  are uploaded and transformed: identical output, an estimated 4-6 %.
+
+Agreed by three or two (Claude and Gemini unless noted):
+- One tile at 4K: drop the f32 brightness pyramid once packed (one-frame scratch), so 36 frames fit
+  the budget; check max_binding for the 3.6 GB planes; output changes only at the old seam. About
+  5-8 % (Opus, Fable; Gemini via f16 planes).
+- Finish the light average early by splitting the reference loop inline (not through a helper, which
+  was round 6's mistake): bit-identical, up to 15 % of the averaging (Opus, Gemini).
+- Algorithm changes worth a guarded try: far references predicted from near ones or from the
+  reverse pair, possibly without the coarse levels for them (Opus, Fable, Gemini; 10-20 %); chroma
+  averaged at half width (Opus, Fable); stopping the search at the noise floor for static blocks
+  (Fable). Fewer references (tr 6 → 4) was rejected by all who weighed it: about 1.6 dB less noise
+  removal in theory.
+- Cheap measurements: the DirectX 12 backend (Opus, Fable); integer sums inside nbr8/diag4 and no
+  tried-vector list on Nvidia (Gemini, bit-identical); final_yuv's redundant colour conversions
+  (Opus, Fable); decoding on the i5-13500's iGPU (Opus, Fable; the iGPU looks disabled).
+- Before any algorithm change, a real-footage guard (static gain and moving-area PSNR on the Ann Lui
+  items and 4K windows), plus strobes, hands, hair and coloured LEDs (Fable, GPT, Gemini).
+- Other workflow points: one noise model for every ISO (Fable, Gemini); stamp outputs with the tool's
+  version (files from before the colour fix can't be told apart); retries and frame-count checks for
+  unattended batches.
+- M1 Pro: real time isn't reachable by tuning (needs 2.6-3.2x). Most useful there: zero-copy import of
+  the v210 input, the ring, half-precision planes (changes output), the algorithm changes above.
