@@ -763,10 +763,12 @@ pub fn run(
     // calls with 12 kept, that is 144 pairs instead of 204.
     let ot_frames = match &io { Io::Rgb { out, .. } => out.dim().0, Io::Yuv { oy, .. } => oy.dim().0 };
     // Each pair is (current frame, reference, the pair one frame nearer on the same side or
-    // u32::MAX). GIGDENOISE_CHAIN=1 (an experiment): pairs ordered by distance, the coarse levels
-    // searched for the nearest pairs only, and each farther pair's full-resolution search seeded
-    // from the nearer pair's vectors instead (search.wgsl, P.pad4).
-    let chain = std::env::var("GIGDENOISE_CHAIN").map(|v| v == "1").unwrap_or(false);
+    // u32::MAX). Chained search (default since 2026-12-02; GIGDENOISE_CHAIN=0 for the old search):
+    // pairs ordered by distance, the coarse levels searched for the nearest pairs only, and each
+    // farther pair's full-resolution search seeded from the nearer pair's vectors instead
+    // (search.wgsl, P.pad4). 4 % faster at 4K on the RTX 2070 SUPER and slightly better on both
+    // quality guards (records/speed_log.md).
+    let chain = std::env::var("GIGDENOISE_CHAIN").map(|v| v != "0").unwrap_or(true);
     let mut pairs: Vec<u32> = vec![];
     let mut lookup: Vec<i32> = vec![-1; t_len * 2 * tr];
     let mut groups: Vec<(u32, u32)> = vec![];      // with chain: (first pair, pairs) per distance

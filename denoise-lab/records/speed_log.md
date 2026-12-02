@@ -1091,3 +1091,7 @@ also halve the frame store in shared memory.
 (one each side for the chroma filter); the 34 pixels a workgroup row needs are now converted once
 into workgroup memory. 54 -> 48 ms a call, identical output (it's memory-bound: the conversion's
 reads of the averaged planes stay).
+
+**Made the default (2026-12-02, the user's call):** `GIGDENOISE_CHAIN=0` gives the old search, bit
+for bit. With the shared output conversion too, the 4K clip tool runs at 28.3 fps (twice) against
+27.1 with the old search; the clip tool test passes.

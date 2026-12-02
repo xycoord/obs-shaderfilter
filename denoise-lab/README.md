@@ -42,7 +42,7 @@ Pass several clips or a whole folder at once. On Windows you can also drag clips
 `--out FOLDER`, `--codec prores-fast|prores-lt|prores|prores-hq|dnxhr`, and `--start`/`--seconds`
 to try a short stretch first.
 
-What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 27 frames a second, faster
+What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 28 frames a second, faster
 than real time (a minute of 23.976 fps footage in under a minute; it was about 13 on 2026-12-01);
 1080p several times faster. At 4K the GPU denoise is the limit: about 90 % of the time is spent in
 GPU calls, with decoding and encoding running alongside on the CPU. On an M1 Pro MacBook (16 GB), 4K is about
@@ -56,10 +56,10 @@ Each denoised file says what made it in its comment tag (in Resolve: the clip's 
 code differed from it), the date, the codec, and any `GIGDENOISE_` switches set. Files without it
 are from before 2026-12-02 and may have the colour shift fixed that day.
 
-`GIGDENOISE_CHAIN=1` (try it on a clip first): farther frames start their motion search from the
-nearer frame's vectors and skip the coarse levels; about 4 % faster (27.8 fps against 26.7 at 4K)
-and slightly more noise removed on the real test footage, but the output changes a little, so it's
-off by default (`records/speed_log.md`).
+Since the evening of 2026-12-02 farther frames start their motion search from the
+nearer frame's vectors and skip the coarse levels: about 4 % faster and slightly more noise removed
+on the real test footage, with the picture changing a little. `GIGDENOISE_CHAIN=0` gives the old
+search's output exactly (`records/speed_log.md`).
 
 ### Denoising only what the edit uses
 

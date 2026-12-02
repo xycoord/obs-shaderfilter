@@ -195,10 +195,11 @@ after the M1 Pro's" on). What touches Metal, and what to check there:
   the 4 GB budget; forcing one piece swapped and was slower), so nothing was changed for Metal. See
   "After merging the PC's v210, frame ring and planner work" in the speed log.
 - **Later the same day:** `final_yuv.wgsl` converts each workgroup row's pixels once into workgroup
-  memory (identical output, 54 -> 48 ms a 4K call here; untried on Metal). `GIGDENOISE_CHAIN=1`
-  (off by default; identical when off) searches farther frames from the nearer frame's vectors and
-  skips their coarse levels: 4 % faster here, passes both quality guards, output changes slightly;
-  worth timing on the Mac, where the search is a bigger share. 16-bit planes were bounded at 4 % of
+  memory (identical output, 54 -> 48 ms a 4K call here; untried on Metal). The chained search
+  (now the default everywhere; `GIGDENOISE_CHAIN=0` is the old search, bit for bit) searches farther
+  frames from the nearer frame's vectors and skips their coarse levels: 4 % faster here, passes both
+  quality guards, output changes slightly. **On the Mac:** time it against `GIGDENOISE_CHAIN=0`
+  (the search is a bigger share there) and save new `climb.py` baselines, since output changed. 16-bit planes were bounded at 4 % of
   a call here, but would also halve the Mac's frame store in shared memory. Outputs now carry a
   version stamp in their comment tag. Real-footage guard: `gpu_climb/real_guard.py` (needs the
   git-ignored `testset/pc_annlui`, PC only for now).
