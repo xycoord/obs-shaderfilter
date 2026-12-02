@@ -244,6 +244,11 @@ impl Gpu {
             // on an RTX 2070 SUPER, same totals. Nvidia only: Metal has no such instruction (naga
             // would emulate it). GIGDENOISE_SEARCH_DOT4=0/1 overrides.
             let dot4 = search_int && std::env::var("GIGDENOISE_SEARCH_DOT4").map(|v| v == "1").unwrap_or(nv);
+            // The averaging's cells taken in vertical strips of this many (see degrain.wgsl): on an
+            // RTX 2070 SUPER a one-tile 4K chunk's averaging took 271 ms row by row, 182 in strips of
+            // 32 (12: 205, 16: 192, 24: 186, 64: 194), same output. Untried elsewhere.
+            // GIGDENOISE_STRIP overrides (0 = row by row).
+            let strip: u32 = std::env::var("GIGDENOISE_STRIP").ok().and_then(|v| v.parse().ok()).unwrap_or(if nv { 32 } else { 0 });
             let desc = wgpu::ShaderModuleDescriptor {
                 label: Some(name),
                 source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}")
@@ -266,6 +271,7 @@ impl Gpu {
                     .replace("const DIAG16: bool = true;", if info.backend == wgpu::Backend::Metal { "const DIAG16: bool = false;" } else { "const DIAG16: bool = true;" })
                     .replace("const SAD_INT: bool = false;", &format!("const SAD_INT: bool = {search_int};"))
                     .replace("const VEC_REF: bool = false;", &format!("const VEC_REF: bool = {search_int};"))
+                    .replace("const STRIP: u32 = 0u;", &format!("const STRIP: u32 = {strip}u;"))
                     .replace("fn lanes(d: u32) -> u32 { return (d & 0x00FF00FFu) + ((d >> 8u) & 0x00FF00FFu); }",
                         if dot4 { "fn lanes(d: u32) -> u32 { return dot4U8Packed(d, 0x01010101u); }" } else { "fn lanes(d: u32) -> u32 { return (d & 0x00FF00FFu) + ((d >> 8u) & 0x00FF00FFu); }" })
                     .replace("fn lane_sum(acc: u32) -> u32 { return (acc & 0xFFFFu) + (acc >> 16u); }",
@@ -633,9 +639,108 @@ impl YuvIn<'_> {
     }
 }
 
+/// The per-frame buffers of a stream, kept between calls: the colour planes (plane 0 doubling as the
+/// level-0 brightness), the f32 pyramid levels and the packed 8-bit levels, each a ring of `ring`
+/// frames (see slot() in common.wgsl). A call whose first `carry` frames are the previous call's
+/// last ones (the clip tool's 2*TR frames of context) then uploads, transforms, shrinks and packs
+/// only its new frames. Each slot remembers a hash of its frame's input, so a carried frame that
+/// isn't the one in the ring is caught and everything is computed afresh.
+struct FrameStore {
+    key: (usize, usize, bool),          // h, w, planes_px
+    ring: usize,
+    planes: (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer),   // as run() binds them: plane 1 (or px), plane 0, plane 2
+    pyr: Vec<wgpu::Buffer>,             // f32 levels 1..
+    packed: Vec<wgpu::Buffer>,          // packed levels 0..
+    base: usize,                        // slot of the last call's frame 0
+    last_t: usize,                      // frames in the last call
+    hashes: Vec<u64>,                   // per slot; 0 = empty
+    bytes: u64,
+}
+
+thread_local! {
+    static STORE: std::cell::RefCell<std::mem::ManuallyDrop<Option<FrameStore>>> =
+        std::cell::RefCell::new(std::mem::ManuallyDrop::new(None));
+}
+
+/// Ring size of a stream's frame store: the clip tool's calls are 2*TR + k frames (36 at 4K).
+const RING: usize = 36;
+
+fn store_bytes() -> u64 {
+    STORE.with(|s| s.borrow().as_ref().map_or(0, |st| st.bytes))
+}
+
+/// Free the frame store (release_pool() also does).
+fn drop_store() {
+    STORE.with(|s| { **s.borrow_mut() = None; });
+}
+
+/// The pyramid's level sizes for a w x h frame, finest first (as run() builds it).
+fn level_dims(w: u32, h: u32) -> Vec<(u32, u32)> {
+    let mut d = vec![(w, h)];
+    while d.len() < 5 && d.last().unwrap().0 > 128 && d.last().unwrap().1 > 72 {
+        let (wc, hc) = *d.last().unwrap();
+        d.push(((wc + 1) / 2, (hc + 1) / 2));
+    }
+    d
+}
+
+/// Words of one frame of a packed level wl x hl (rows padded, see common.wgsl).
+fn packed_words(wl: u32, hl: u32) -> usize {
+    ((((wl + 3) / 4 + 2 * LUM_PAD / 4).next_multiple_of(2)) * (hl + 2 * LUM_PAD)) as usize
+}
+
+impl FrameStore {
+    fn new(gpu: &Gpu, h: usize, w: usize, ring: usize) -> FrameStore {
+        let mut bytes = 0u64;
+        let mut alloc = |words: usize| {
+            bytes += 4 * words.max(1) as u64;
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None, size: 4 * words.max(1) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let one = ring * h * w;
+        let planes = if gpu.planes_px { (alloc(4 * one), alloc(one), alloc(1)) } else { (alloc(one), alloc(one), alloc(one)) };
+        let dims = level_dims(w as u32, h as u32);
+        let pyr = dims[1..].iter().map(|&(wl, hl)| alloc((wl * hl) as usize * ring)).collect();
+        let packed = dims.iter().map(|&(wl, hl)| alloc(packed_words(wl, hl) * ring)).collect();
+        FrameStore { key: (h, w, gpu.planes_px), ring, planes, pyr, packed, base: 0, last_t: 0, hashes: vec![0; ring], bytes }
+    }
+}
+
+/// A hash of frame f's input (every 8th row, all of it), to check a carried frame (never 0).
+fn frame_hash(io: &Io, f: usize) -> u64 {
+    let mut hsh: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut mix = |words: &[u32]| for &x in words {
+        hsh = (hsh ^ x as u64).wrapping_mul(0x0100_0000_01b3).rotate_left(5);
+    };
+    match io {
+        Io::Yuv { input: YuvIn::V210 { src, .. }, .. } => {
+            for r in (0..src.dim().1).step_by(8) {
+                let row = src.slice(s![f, r, ..]);
+                match row.as_slice() { Some(sl) => mix(sl), None => mix(&row.iter().cloned().collect::<Vec<_>>()) }
+            }
+        }
+        Io::Yuv { input: YuvIn::Planar { y, u, v }, .. } => {
+            for r in (0..y.dim().1).step_by(8) {
+                for p in [y, u, v] {
+                    mix(&p.slice(s![f, r, ..]).iter().map(|&x| x as u32).collect::<Vec<_>>());
+                }
+            }
+        }
+        Io::Rgb { input, .. } => {
+            for r in (0..input.dim().1).step_by(8) {
+                mix(&input.slice(s![f, r, .., ..]).iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+            }
+        }
+    }
+    hsh | 1
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
-    gpu: &Gpu, mut io: Io<'_, '_>, crop: (usize, usize, usize),
+    gpu: &Gpu, mut io: Io<'_, '_>, crop: (usize, usize, usize), stream: Option<usize>,
     fwd_tab: &[f32], fwd_lo: f32, fwd_step: f32, mat: &[f32], imat: &[f32],
     inv_tab: &[f32], inv_lo: [f32; 3], inv_step: [f32; 3],
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32,
@@ -723,16 +828,44 @@ pub fn run(
     let b_itab = gpu.storage(bytemuck::cast_slice(inv_tab));
     let b_pairs = gpu.storage(bytemuck::cast_slice(&pairs));
     let b_lookup = gpu.storage(bytemuck::cast_slice(&lookup));
-    let plane_words = t_len * 3 * h * w;
-    let b_planes = gpu.empty(if gpu.planes_px { t_len * 4 * h * w } else { plane_words });
+    // The opponent planes: three [T][H][W] buffers (one 36-frame 4K window is 1.2 GB a plane, inside
+    // the 2 GB binding limit), plane 0 also serving as the level-0 brightness the pyramid is built
+    // from (it used to be a separate copy); or with planes_px (Metal) one [T][H][W][4] buffer plus
+    // the brightness. See forward.wgsl.
+    // A stream (copied-in input only): the per-frame buffers come from the frame store, and the
+    // frames carried over from the last call are already in it (see FrameStore).
+    let mut store: Option<FrameStore> = None;
+    let mut carry = 0usize;
+    if let (Some(c), None) = (stream, &in_import) {
+        let ring = RING.max(t_len);
+        let mut st = STORE.with(|s| s.borrow_mut().take())
+            .filter(|st| st.key == (h, w, gpu.planes_px) && st.ring >= t_len)
+            .unwrap_or_else(|| { drop_store(); FrameStore::new(gpu, h, w, ring) });
+        let hashes: Vec<u64> = (0..t_len).map(|f| frame_hash(&io, f)).collect();
+        let mut c = c.min(t_len).min(st.last_t);
+        if (0..c).any(|i| st.hashes[(st.base + st.last_t - c + i) % st.ring] != hashes[i]) { c = 0; }
+        let b0 = (st.base + st.last_t - c) % st.ring;     // slot of this call's frame 0
+        for (f, &hv) in hashes.iter().enumerate().skip(c) { st.hashes[(b0 + f) % st.ring] = hv; }
+        (st.base, st.last_t) = (b0, t_len);
+        (base.pad5, base.pad6) = (st.ring as u32, b0 as u32);
+        carry = c;
+        store = Some(st);
+    }
+    let one_plane = t_len * h * w;
+    let (b_planes, levels0, b_pl2) = if let Some(st) = &store {
+        (st.planes.0.clone(), st.planes.1.clone(), st.planes.2.clone())
+    } else if gpu.planes_px {
+        (gpu.empty(4 * one_plane), gpu.empty(one_plane), gpu.empty(1))
+    } else {
+        (gpu.empty(one_plane), gpu.empty(one_plane), gpu.empty(one_plane))
+    };
 
     // 1. forward transform (+ level-0 brightness). A copied-in input goes up one frame at a time,
     // each frame's transform submitted as soon as it is written, so the GPU works on one frame
-    // while the next is copied.
-    let levels0 = gpu.empty(t_len * h * w);
+    // while the next is copied. In a stream, frames carried over are already done.
     let per = if in_import.is_some() { t_len } else { 1 };
     let mut t_up = 0.0;
-    for a in (0..t_len).step_by(per) {
+    for a in (carry..t_len).step_by(per) {
         let b = (a + per).min(t_len);
         if in_import.is_none() {
             let t0 = std::time::Instant::now();
@@ -749,20 +882,22 @@ pub fn run(
         let mut e = gpu.device.create_command_encoder(&Default::default());
         let mut p = base;
         p.pad3 = a as u32;
-        gpu.dispatch(&mut e, if yuv { "forward_yuv" } else { "forward" }, &p, &[&b_in, &b_ftab, &b_mat, &b_planes, &levels0], ww, hh, (b - a) as u32);
+        gpu.dispatch(&mut e, if yuv { "forward_yuv" } else { "forward" }, &p, &[&b_in, &b_ftab, &b_mat, &b_planes, &levels0, &b_pl2], ww, hh, (b - a) as u32);
         gpu.queue.submit([e.finish()]);
     }
     if prof { PROFILE.with(|m| *m.borrow_mut().entry("host_upload".into()).or_insert(0.0) += t_up); }
     let mut enc = gpu.device.create_command_encoder(&Default::default());
-    let mut levels: Vec<(u32, u32, wgpu::Buffer)> = vec![(ww, hh, levels0)];
-    // 2. pyramid
-    while levels.len() < 5 && levels.last().unwrap().0 > 128 && levels.last().unwrap().1 > 72 {
-        let (wc, hc) = (levels.last().unwrap().0, levels.last().unwrap().1);
-        let (wl, hl) = ((wc + 1) / 2, (hc + 1) / 2);
-        let buf = gpu.empty((wl * hl) as usize * t_len);
+    let mut levels: Vec<(u32, u32, wgpu::Buffer)> = vec![(ww, hh, levels0.clone())];
+    // 2. pyramid (in a stream, for the new frames only: pad3 is the first frame done)
+    let dims = level_dims(ww, hh);
+    for (li, &(wl, hl)) in dims.iter().enumerate().skip(1) {
+        let (wc, hc) = dims[li - 1];
+        let buf = match &store { Some(st) => st.pyr[li - 1].clone(), None => gpu.empty((wl * hl) as usize * t_len) };
         let mut p = base;
-        p.wl = wl; p.hl = hl; p.wc = wc; p.hc = hc;
-        gpu.dispatch(&mut enc, "down", &p, &[&levels.last().unwrap().2, &buf], wl, hl, t);
+        p.wl = wl; p.hl = hl; p.wc = wc; p.hc = hc; p.pad3 = carry as u32;
+        if carry < t_len {
+            gpu.dispatch(&mut enc, "down", &p, &[&levels.last().unwrap().2, &buf], wl, hl, (t_len - carry) as u32);
+        }
         levels.push((wl, hl, buf));
     }
     // 3. motion search, coarsest to finest
@@ -773,11 +908,11 @@ pub fn run(
         // 8-bit brightness with LUM_PAD pixels of repeated edge on every side (see common.wgsl)
         // (rows rounded up to an even number of words: the search may read them in pairs)
         let (w4p, hp) = (((wl + 3) / 4 + 2 * LUM_PAD / 4).next_multiple_of(2), hl + 2 * LUM_PAD);
-        let lum = &gpu.empty((w4p * hp * t) as usize);
-        {
+        let lum = &match &store { Some(st) => st.packed[l].clone(), None => gpu.empty((w4p * hp * t) as usize) };
+        if carry < t_len {
             let mut p = base;
-            p.wl = wl; p.hl = hl;
-            gpu.dispatch(&mut enc, "pack", &p, &[lum32, lum], w4p, hp, t);
+            p.wl = wl; p.hl = hl; p.pad3 = carry as u32;
+            gpu.dispatch(&mut enc, "pack", &p, &[lum32, lum], w4p, hp, (t_len - carry) as u32);
         }
         let (bsl, offl) = if l == 0 { (16u32, 8u32) } else { (8, 0) };
         let (nbxl, nbyl) = if l == 0 { (nbx, nby) } else { ((wl + 7) / 8, (hl + 7) / 8) };
@@ -917,7 +1052,12 @@ pub fn run(
         p.pad3 = tf;
         p.lt0 = tf;  // the per-batch buffers hold frames tf..tf+nf
         // 4. averaging
-        gpu.dispatch(&mut e, "degrain", &p, &[&b_planes, &b_lookup, &fvx, &fvy, &fsad, &b_strong, &b_light], ww, hh, nf);
+        if gpu.planes_px {
+            gpu.dispatch(&mut e, "degrain", &p, &[&b_planes, &b_lookup, &fvx, &fvy, &fsad, &b_strong, &b_light], ww, hh, nf);
+        } else {
+            // planes 0, 1, 2 at bindings 1, 8, 9 (see degrain.wgsl)
+            gpu.dispatch(&mut e, "degrain", &p, &[&levels0, &b_lookup, &fvx, &fvy, &fsad, &b_strong, &b_light, &b_planes, &b_pl2], ww, hh, nf);
+        }
         // 5. texture energy of the light brightness plane
         // hp: write (light - blurred)^2 instead of the blur (blur_win.wgsl and blur4.wgsl, which
         // bind the light planes). sub: Some(b) blurs (src - b)^2 instead of src (blur.wgsl).
@@ -991,6 +1131,7 @@ pub fn run(
     // copied-in/out buffers came from empty() and go back to the pool (or are dropped).
     if !in_whole_given && in_import.is_some() { b_in.destroy(); }
     if !out_whole_given && out_import.is_some() { b_out.destroy(); }
+    if let Some(st) = store { STORE.with(|s| **s.borrow_mut() = Some(st)); }
     pool_recycle();
     if prof { PROFILE.with(|m| *m.borrow_mut().entry("host_read".into()).or_insert(0.0) += t_rd.elapsed().as_secs_f64()); }
 }
@@ -1029,6 +1170,7 @@ thread_local! {
 /// Free the GPU buffers kept for reuse (they are otherwise kept until a call of another shape).
 #[pyfunction]
 fn release_pool() {
+    drop_store();
     POOL.with(|p| {
         let mut p = p.borrow_mut();
         p.free.clear();
@@ -1114,7 +1256,7 @@ fn available_memory() -> PyResult<u64> {
     match gpu_ref() {
         Ok(gpu) => Ok(gpu.budget.as_ref().map(|b| {
             let pooled: u64 = POOL.with(|p| p.borrow().free.iter().map(|e| e.0).sum());
-            b.free() + pooled
+            b.free() + pooled + store_bytes()
         }).unwrap_or(0)),
         Err(e) => Err(pyo3::exceptions::PyRuntimeError::new_err(e.clone())),
     }
@@ -1286,7 +1428,7 @@ fn denoise_tiles<'py>(
             let mut o = ov.slice_mut(s![s0..e0, y0..y1, x0..x1, ..]);
             let tr0 = std::time::Instant::now();
             let io = Io::Rgb { input: fr.slice(s![S..E, Y0..Y1, X0..X1, ..]), out: &mut o, in_whole: in_whole.as_ref(), out_whole: out_whole.as_ref() };
-            run(gpu, io, (s0 - S, y0 - Y0, x0 - X0), &ft, fwd_lo, fwd_step, &m, &mi, &it, il, is, tr, light_tr,
+            run(gpu, io, (s0 - S, y0 - Y0, x0 - X0), None, &ft, fwd_lo, fwd_step, &m, &mi, &it, il, is, tr, light_tr,
                 th_y, th_c, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, clog3_io);
             if std::env::var_os("GIGDENOISE_DBG").is_some() { eprintln!("run() call incl. freeing {:.0} ms", tr0.elapsed().as_secs_f64() * 1e3); }
         }
@@ -1331,10 +1473,14 @@ fn tiles_yuv(
     py: Python<'_>, name: &str, src: YuvSrc<'_>, mut oya: ArrayViewMut3<u16>, mut oua: ArrayViewMut3<u16>, mut ova: ArrayViewMut3<u16>,
     tiles: Vec<[usize; 12]>, ft: Vec<f32>, fwd_lo: f32, fwd_step: f32, m: Vec<f32>, mi: Vec<f32>, it: Vec<f32>,
     il: [f32; 3], is: [f32; 3], tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
-    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool, out_first: usize,
+    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool, out_first: usize, carry: Option<usize>,
 ) -> PyResult<()> {
     let (t_len, h, w) = src.dim();
     let err = |m: &str| Err(pyo3::exceptions::PyValueError::new_err(format!("{name}: {m}")));
+    // A stream keeps its frames on the GPU between calls (FrameStore) when a call is one piece of
+    // whole frames; otherwise the store is freed and the call runs as usual.
+    let whole = tiles.len() == 1 && { let k = tiles[0]; k[0] == 0 && k[1] == t_len && k[2] == 0 && k[3] == h && k[4] == 0 && k[5] == w };
+    let stream = carry.filter(|_| whole);
     if w % 4 != 0 { return err("the width must be a multiple of 4"); }
     let ot = oya.dim().0;
     if oya.dim() != (ot, h, w) || oua.dim() != (ot, h, w / 2) || ova.dim() != (ot, h, w / 2) {
@@ -1350,6 +1496,7 @@ fn tiles_yuv(
     }
     py.detach(|| -> Result<(), String> {
         let gpu = gpu_ref().as_ref().map_err(|e| e.clone())?;
+        if stream.is_none() { drop_store(); }
         pool_begin(&tiles.iter().map(|k| [k[1] - k[0], k[3] - k[2], k[5] - k[4], k[7] - k[6], k[9] - k[8], k[11] - k[10]]).collect::<Vec<_>>());
         for k in &tiles {
             let [S, E, Y0, Y1, X0, X1, s0, e0, y0, y1, x0, x1] = *k;
@@ -1359,7 +1506,7 @@ fn tiles_yuv(
                 ou: oua.slice_mut(s![s0 - out_first..e0 - out_first, y0..y1, x0 / 2..x1 / 2]),
                 ov: ova.slice_mut(s![s0 - out_first..e0 - out_first, y0..y1, x0 / 2..x1 / 2]), full_range,
             };
-            run(gpu, io, (s0 - S, y0 - Y0, x0 - X0), &ft, fwd_lo, fwd_step, &m, &mi, &it, il, is, tr, light_tr,
+            run(gpu, io, (s0 - S, y0 - Y0, x0 - X0), stream, &ft, fwd_lo, fwd_step, &m, &mi, &it, il, is, tr, light_tr,
                 th_y, th_c, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, clog3_io);
         }
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
@@ -1382,7 +1529,7 @@ fn vec_of<D: numpy::ndarray::Dimension>(a: &numpy::PyReadonlyArray<'_, f32, D>) 
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (y, u, v, oy, ou, ov, tiles, fwd_tables, fwd_lo, fwd_step, matrix, inv_matrix, inv_tables, inv_lo, inv_step,
                     tr=6, light_tr=2, th_y=2.39, th_c=3.58, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-                    energy_sigma=3.0, search_range=4, clog3_io=false, full_range=false, out_first=0))]
+                    energy_sigma=3.0, search_range=4, clog3_io=false, full_range=false, out_first=0, carry=None))]
 fn denoise_tiles_yuv<'py>(
     py: Python<'py>, y: PyReadonlyArray3<'py, u16>, u: PyReadonlyArray3<'py, u16>, v: PyReadonlyArray3<'py, u16>,
     mut oy: PyReadwriteArray3<'py, u16>, mut ou: PyReadwriteArray3<'py, u16>, mut ov: PyReadwriteArray3<'py, u16>,
@@ -1390,7 +1537,7 @@ fn denoise_tiles_yuv<'py>(
     fwd_lo: f32, fwd_step: f32, matrix: PyReadonlyArray2<'py, f32>, inv_matrix: PyReadonlyArray2<'py, f32>,
     inv_tables: PyReadonlyArray2<'py, f32>, inv_lo: PyReadonlyArray1<'py, f32>, inv_step: PyReadonlyArray1<'py, f32>,
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
-    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool, out_first: usize,
+    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool, out_first: usize, carry: Option<usize>,
 ) -> PyResult<()> {
     let (ya, ua, va) = (y.as_array(), u.as_array(), v.as_array());
     let (t_len, h, w) = ya.dim();
@@ -1401,7 +1548,7 @@ fn denoise_tiles_yuv<'py>(
     tiles_yuv(py, "denoise_tiles_yuv", YuvSrc::Planar(ya, ua, va), oy.as_array_mut(), ou.as_array_mut(), ov.as_array_mut(),
         tiles, vec_of(&fwd_tables), fwd_lo, fwd_step, vec_of(&matrix), vec_of(&inv_matrix), vec_of(&inv_tables),
         [il[0], il[1], il[2]], [is[0], is[1], is[2]], tr, light_tr, th_y, th_c, tex_lo, tex_hi, hp_sigma,
-        energy_sigma, search_range, clog3_io, full_range, out_first)
+        energy_sigma, search_range, clog3_io, full_range, out_first, carry)
 }
 
 /// denoise_tiles_yuv with v210 input: frames [T][H][row words] as ffmpeg's v210 encoder writes
@@ -1411,7 +1558,7 @@ fn denoise_tiles_yuv<'py>(
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (frames, width, oy, ou, ov, tiles, fwd_tables, fwd_lo, fwd_step, matrix, inv_matrix, inv_tables, inv_lo, inv_step,
                     tr=6, light_tr=2, th_y=2.39, th_c=3.58, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-                    energy_sigma=3.0, search_range=4, clog3_io=false, full_range=false, out_first=0))]
+                    energy_sigma=3.0, search_range=4, clog3_io=false, full_range=false, out_first=0, carry=None))]
 fn denoise_tiles_v210<'py>(
     py: Python<'py>, frames: PyReadonlyArray3<'py, u32>, width: usize,
     mut oy: PyReadwriteArray3<'py, u16>, mut ou: PyReadwriteArray3<'py, u16>, mut ov: PyReadwriteArray3<'py, u16>,
@@ -1419,7 +1566,7 @@ fn denoise_tiles_v210<'py>(
     fwd_lo: f32, fwd_step: f32, matrix: PyReadonlyArray2<'py, f32>, inv_matrix: PyReadonlyArray2<'py, f32>,
     inv_tables: PyReadonlyArray2<'py, f32>, inv_lo: PyReadonlyArray1<'py, f32>, inv_step: PyReadonlyArray1<'py, f32>,
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
-    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool, out_first: usize,
+    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool, out_first: usize, carry: Option<usize>,
 ) -> PyResult<()> {
     let fa = frames.as_array();
     if fa.dim().2 < 4 * width.div_ceil(6) {
@@ -1429,7 +1576,7 @@ fn denoise_tiles_v210<'py>(
     tiles_yuv(py, "denoise_tiles_v210", YuvSrc::V210(fa, width), oy.as_array_mut(), ou.as_array_mut(), ov.as_array_mut(),
         tiles, vec_of(&fwd_tables), fwd_lo, fwd_step, vec_of(&matrix), vec_of(&inv_matrix), vec_of(&inv_tables),
         [il[0], il[1], il[2]], [is[0], is[1], is[2]], tr, light_tr, th_y, th_c, tex_lo, tex_hi, hp_sigma,
-        energy_sigma, search_range, clog3_io, full_range, out_first)
+        energy_sigma, search_range, clog3_io, full_range, out_first, carry)
 }
 
 #[pymodule]

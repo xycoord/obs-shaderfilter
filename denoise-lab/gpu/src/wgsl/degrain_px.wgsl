@@ -57,7 +57,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
     }
     workgroupBarrier();
     if (id.x >= P.w || id.y >= P.h || t >= P.t) { return; }
-    let c = planes[(t * P.h + id.y) * P.w + id.x];
+    let c = planes[(slot(t) * P.h + id.y) * P.w + id.x];
     var as0 = 0.0; var as1 = 0.0; var as2 = 0.0;
     var al0 = 0.0; var al1 = 0.0; var al2 = 0.0;
     for (var b = 0u; b < 4u; b++) {
@@ -69,7 +69,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
             let e = tab[b * nk + k];
             let wy = e.z; let wc = e.w;
             if (wy <= 0.0 && wc <= 0.0) { continue; }
-            let rf = select(t + 1u + k / 2u, t - 1u - k / 2u, (k & 1u) == 0u);
+            let rf = slot(select(t + 1u + k / 2u, t - 1u - k / 2u, (k & 1u) == 0u));   // its slot
             let cx = clamp(x + bitcast<i32>(e.x), 0, i32(P.w) - 1);
             let cy = clamp(y + bitcast<i32>(e.y), 0, i32(P.h) - 1);
             let v = planes[(rf * P.h + u32(cy)) * P.w + u32(cx)];

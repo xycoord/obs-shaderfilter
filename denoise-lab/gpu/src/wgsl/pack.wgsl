@@ -8,13 +8,15 @@ const LUM_SCALE: f32 = 102.0;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= lum_w4p() || id.y >= lum_hp() || id.z >= P.t) { return; }
+    let t = id.z + P.pad3;  // pad3: first frame of this dispatch
+    if (id.x >= lum_w4p() || id.y >= lum_hp() || t >= P.t) { return; }
+    let s = slot(t);
     let y = u32(clamp(i32(id.y) - LPAD, 0, i32(P.hl) - 1));
-    let row = (id.z * P.hl + y) * P.wl;
+    let row = (s * P.hl + y) * P.wl;
     var v: vec4<f32>;
     for (var i = 0; i < 4; i++) {
         let x = clamp((i32(id.x) - LPADW) * 4 + i, 0, i32(P.wl) - 1);
         v[i] = src[row + u32(x)] / LUM_SCALE;
     }
-    dst[(id.z * lum_hp() + id.y) * lum_w4p() + id.x] = pack4x8unorm(v);
+    dst[(s * lum_hp() + id.y) * lum_w4p() + id.x] = pack4x8unorm(v);
 }

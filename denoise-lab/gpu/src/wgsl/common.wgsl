@@ -17,10 +17,21 @@ struct Params {
     ct: u32, cy: u32, cx: u32, ot: u32,
     oh: u32, ow: u32, pad3: u32, pad4: u32,
     // first frame held in the per-batch buffers (strong, light, blur temporaries, energy), and the
-    // first output frame held in the output buffer (0 when it holds them all)
+    // first output frame held in the output buffer (0 when it holds them all); the frame ring's
+    // size (pad5, 0 = no ring) and the slot of the call's frame 0 (pad6), see slot()
     lt0: u32, lo0: u32, pad5: u32, pad6: u32,
 };
 @group(0) @binding(0) var<uniform> P: Params;
+
+// Where frame f of a call is held in the per-frame buffers (colour planes, brightness pyramid,
+// packed brightness). In a stream (lib.rs) they are a ring of P.pad5 frames kept between calls, so
+// the frames one call shares with the next aren't uploaded and transformed again. (f and P.pad6 are
+// both below P.pad5, and both 0 with no ring.) Shaders map a frame once, not on every read: a
+// mapping on every read made the search and averaging several per cent slower.
+fn slot(f: u32) -> u32 {
+    let s = f + P.pad6;
+    return select(s, s - P.pad5, P.pad5 > 0u && s >= P.pad5);
+}
 
 // The search's 8-bit brightness levels (pack.wgsl) carry LPAD pixels (LPADW words) of repeated
 // edge pixels on every side, so blocks and candidates near or past the edge read whole words
@@ -32,6 +43,7 @@ fn lum_w4p() -> u32 { return ((P.wl + 3u) / 4u + 2u * u32(LPADW) + 1u) & ~1u; }
 fn lum_hp() -> u32 { return P.hl + 2u * u32(LPAD); }
 // Word index of the word holding pixel column 4*x4 (x4 may be negative, down to -LPADW) of row y
 // (down to -LPAD) of frame f.
+// (f is the frame's slot: see slot() below; the search maps its two frames once.)
 fn lum_at(f: u32, x4: i32, y: i32) -> u32 { return (f * lum_hp() + u32(y + LPAD)) * lum_w4p() + u32(x4 + LPADW); }
 
 // Camera colour <-> working space, for denoising camera files directly (forward.wgsl and

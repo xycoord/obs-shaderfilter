@@ -6,9 +6,12 @@
 @group(0) @binding(1) var<storage, read> src: array<u32>;
 @group(0) @binding(2) var<storage, read> tab: array<f32>;          // [3][fwd_n]
 @group(0) @binding(3) var<storage, read> mat: array<f32>;          // [3][3]
-@group(0) @binding(4) var<storage, read_write> planes: array<f32>; // [T][3][H][W], or [T][H][W][4] with PLANES_PX
+// The planes as forward.wgsl stores them: plane 0 in lum0, 1 in planes, 2 in pl2, each [T][H][W]
+// (or with PLANES_PX all three in planes, [T][H][W][4]).
+@group(0) @binding(4) var<storage, read_write> planes: array<f32>;
 const PLANES_PX: bool = false;
 @group(0) @binding(5) var<storage, read_write> lum0: array<f32>;   // [T][H][W]
+@group(0) @binding(6) var<storage, read_write> pl2: array<f32>;    // [T][H][W]
 
 const KR: f32 = 0.2126;
 const KB: f32 = 0.0722;
@@ -53,7 +56,7 @@ fn c_at(k: u32, y: u32) -> vec2<f32> {
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let x = id.x; let y = id.y; let t = id.z + P.pad3;  // pad3: first frame of this batch
     if (x >= P.w || y >= P.h || t >= P.t) { return; }
-    let pix = (t * P.h + y) * P.w + x;
+    let pix = (slot(t) * P.h + y) * P.w + x;   // its place in the frame store (see slot())
     let w2 = (P.w + 1u) / 2u;
     let k = x / 2u;
     var c = c_at(k, y);
@@ -78,10 +81,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let a = f - f32(i);
         v[c] = tab[c * P.fwd_n + i] * (1.0 - a) + tab[c * P.fwd_n + i + 1u] * a;
     }
-    let plane = P.w * P.h;
     for (var p = 0u; p < 3u; p++) {
         let z = mat[p * 3u] * v[0] + mat[p * 3u + 1u] * v[1] + mat[p * 3u + 2u] * v[2];
-        if (PLANES_PX) { planes[pix * 4u + p] = z; } else { planes[(t * 3u + p) * plane + y * P.w + x] = z; }
-        if (p == 0u) { lum0[pix] = z; }
+        if (PLANES_PX) { planes[pix * 4u + p] = z; if (p == 0u) { lum0[pix] = z; } }
+        else if (p == 0u) { lum0[pix] = z; } else if (p == 1u) { planes[pix] = z; } else { pl2[pix] = z; }
     }
 }

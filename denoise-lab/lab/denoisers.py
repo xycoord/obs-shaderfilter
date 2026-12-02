@@ -378,20 +378,26 @@ def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb, keep=None, plane_
     pixel per frame: 16 as stored on Metal, 12 elsewhere) inside the device's binding limit.
     keep=(a, b): only frames a..b are output (see gpu_blend).
 
-    Working set: about 22 bytes per pixel per frame stay for every frame of a window (colour
-    planes 12, or 16 on Metal; brightness 4; pyramid, packed brightness and motion vectors about 6),
-    planned as 32; the averaging, blurs and output work one frame at a time in buffers of about 60
-    bytes per pixel, planned as 64 once, or twice for frames of up to batch2_px pixels, which go two
-    a batch (Metal: 4 million; see batch2_px in gpu/src/lib.rs)."""
+    Working set, measured on an RTX 2070 SUPER (2026-12-02): about 16.2 bytes per pixel per frame
+    stay for every frame of a window (the three colour planes 12, plane 0 doubling as the level-0
+    brightness; the pyramid, packed brightness and motion vectors about 4.2), planned as 18; on Metal
+    the planes are 16 bytes a pixel and the brightness 4 more, planned as 26. The averaging, blurs and
+    output work one frame at a time in buffers of about 44 bytes per pixel, planned as 48 once, or
+    twice for frames of up to batch2_px pixels, which go two a batch (Metal: 4 million; see batch2_px
+    in gpu/src/lib.rs). The largest binding is one colour plane (4 bytes per pixel-frame), or the
+    whole pixel-at-a-time planes buffer on Metal. (Until 2026-12-02 this planned 32 and 64, with the
+    three planes in one binding: a 36-frame 4K window took two column tiles here; now it takes one.)"""
     k0, k1 = keep if keep is not None else (0, t_len)
     need = min(k1 + tr, t_len) - max(k0 - tr, 0)   # frames one window over the whole kept range reads
+    per_frame = plane_bytes + (4 if plane_bytes == 16 else 0) + 6
+    bind_bytes = plane_bytes if plane_bytes == 16 else 4
     best = None
     for ny in range(1, 9):
         for nx in range(1, 9):
             th_, tw_ = -(-h // ny), -(-w // nx)
             px = (th_ + (2 * margin if ny > 1 else 0)) * (tw_ + (2 * margin if nx > 1 else 0))
-            once = 64 * px * (2 if px <= batch2_px else 1)
-            frames_fit = int(min((mem_mb * 2 ** 20 - once) / (32 * px), max_binding_mb * 2 ** 20 / (plane_bytes * px)))
+            once = 48 * px * (2 if px <= batch2_px else 1)
+            frames_fit = int(min((mem_mb * 2 ** 20 - once) / (per_frame * px), max_binding_mb * 2 ** 20 / (bind_bytes * px)))
             if frames_fit < min(need, 2 * tr + 1):
                 continue
             span = k1 - k0 if frames_fit >= need else frames_fit - 2 * tr
@@ -504,13 +510,17 @@ def _gpu_params(tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_si
 
 
 def gpu_blend_yuv(y, u, v, full_range, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_hi=1.0,
-                  hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None):
+                  hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None, carry=None):
     """gpu_blend on camera files' own samples: 10-bit 4:2:2 Y'CbCr in u16, y [T][H][W] and u, v
     [T][H][W/2] (full_range: 0..1023, else legal range), C-Log3 / Cinema Gamut. Returns legal-range
     (oy, ou, ov) of the same shapes, ready for an editing codec; or writes into out=(oy, ou, ov).
     The GPU does the Y'CbCr <-> RGB conversion, so a third as many bytes go to and from it as with
     float RGB, and no CPU time goes on converting. The width must be a multiple of 4.
-    With keep=(a, b), out may hold just frames a..b (b - a frames) instead of all of them."""
+    With keep=(a, b), out may hold just frames a..b (b - a frames) instead of all of them.
+    carry=n streams a clip through successive calls: this call's first n frames are the previous
+    call's last n, which stay on the GPU between calls (when a call is one piece of whole frames;
+    FrameStore in gpu/src/lib.rs) and aren't uploaded or transformed again. Same output either way.
+    gigdenoise_gpu.release_pool() frees them."""
     import gigdenoise_gpu
     t_len, h, w = y.shape
     tiles = _gpu_tiles(t_len, h, w, tr, margin, mem_mb, keep, align=4)
@@ -519,7 +529,7 @@ def gpu_blend_yuv(y, u, v, full_range, tr=6, light_tr=2, thsad=300, thsadc=450, 
     out_first = keep[0] if keep is not None and out[0].shape[0] < t_len else 0
     gigdenoise_gpu.denoise_tiles_yuv(y, u, v, *out, tiles, *_gpu_tables(), **_gpu_params(
         tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range),
-        clog3_io=True, full_range=bool(full_range), out_first=out_first)
+        clog3_io=True, full_range=bool(full_range), out_first=out_first, carry=carry)
     return out
 
 
@@ -529,7 +539,7 @@ def v210_row_words(w):
 
 
 def gpu_blend_v210(frames, width, full_range, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_hi=1.0,
-                   hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None):
+                   hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None, carry=None):
     """gpu_blend_yuv with v210 input, as ffmpeg's v210 encoder writes it: frames is uint32
     [T][H][v210_row_words(width)]. A third fewer bytes than the planes; the same output. (ffmpeg's
     v210 keeps samples within 4..1019; camera C-Log3 stays well inside that.)"""
@@ -542,7 +552,7 @@ def gpu_blend_v210(frames, width, full_range, tr=6, light_tr=2, thsad=300, thsad
     out_first = keep[0] if keep is not None and out[0].shape[0] < t_len else 0
     gigdenoise_gpu.denoise_tiles_v210(frames, w, *out, tiles, *_gpu_tables(), **_gpu_params(
         tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range),
-        clog3_io=True, full_range=bool(full_range), out_first=out_first)
+        clog3_io=True, full_range=bool(full_range), out_first=out_first, carry=carry)
     return out
 
 

@@ -880,3 +880,45 @@ Agreed by three or two (Claude and Gemini unless noted):
   unattended batches.
 - M1 Pro: real time isn't reachable by tuning (needs 2.6-3.2x). Most useful there: zero-copy import of
   the v210 input, the ring, half-precision planes (changes output), the algorithm changes above.
+
+### One piece at 4K, averaging in strips, frames kept on the GPU between calls (2026-12-02, RTX 2070 SUPER)
+
+Clip tool on the same 20 s of 4K, alternating; the GPU times from `GIGDENOISE_PROFILE` on one real
+36-frame chunk.
+
+1. **Planes in three buffers, no brightness copy.** `forward.wgsl` / `forward_yuv.wgsl` wrote the
+   three opponent planes into one [T][3][H][W] buffer and plane 0 again into a [T][H][W] brightness
+   buffer for the pyramid. Now each plane has its own [T][H][W] buffer and plane 0 is the brightness
+   (`degrain.wgsl` binds the three). 1.2 GB less at 4K, and a 36-frame 4K plane (1.2 GB) fits the
+   2 GB binding limit that the three together (3.6 GB) didn't. Output identical. Metal's
+   pixel-at-a-time planes keep their own layout (checked here with `GIGDENOISE_DEGRAIN=px`).
+2. **Planner on measured bytes.** A 36-frame piece held 16.2 bytes per pixel-frame plus about 44 per
+   pixel for the one-frame buffers; `_gpu_plan` now plans 18 and 48 (26 on Metal), with the binding
+   limit checked per plane. A 36-frame 4K chunk now takes one piece (5151 MB) instead of two column
+   tiles. Output changes from the two-tile version (18 % of samples, up to 52 codes): the right
+   tile's coarse pyramid grid was offset from the whole frame's, so its predictors differed
+   throughout; one piece is what an untiled run gives.
+3. **But one piece was slower** (tool 21.0-21.2 fps against 21.9-22.0 with two tiles; averaging
+   +17 %, forward +19 %). Not memory: 28-frame chunks showed the same. Full 3840-px rows put more of
+   the 12 references' rows in play at once than the 4 MB L2 holds. **`degrain.wgsl` now takes its 8x8
+   cells in vertical strips** (`STRIP`, 32 cells = 256 px on Nvidia, `GIGDENOISE_STRIP`): one-piece
+   averaging 271 → 182 ms (strip 8: 228, 12: 205, 16: 192, 24: 186, 64: 194), identical output. The
+   same for the search (`SSTRIP`) didn't help (361-373 ms at any width) and was taken out.
+4. **The frame ring.** In a stream (`gpu_blend_v210(..., carry=n)`, the tool passes its 2*TR carried
+   frames), the planes, the f32 pyramid and the packed levels live in a 36-frame ring kept between
+   calls (`FrameStore` in lib.rs; `slot()` in common.wgsl maps a call's frame to its slot); carried
+   frames aren't uploaded, transformed, shrunk or packed again. Each slot keeps a hash of its frame's
+   input (every 8th row), so a carried frame that isn't the one in the ring is caught and the call
+   computes everything. Only when a call is one piece of whole frames; `release_pool()` frees it, and
+   `available_memory()` counts it as free like the pool. A first version mapped the slot on every
+   read and cost several per cent in the search and averaging; the shaders now map each frame once.
+   Tool: 22.9-23.1 fps streaming, 22.3-22.5 not streaming, 22.5 two tiles. Output identical to not
+   streaming; `tests/test_denoise_clip.py` passes (its 1080p chunks carry 12 frames in a 48-frame
+   ring).
+5. **The reader copies the carried frames** into the next chunk's buffer (it was 0.6 s per 20 s on
+   the main thread): 23.6-23.7 fps.
+
+Now: 4K about 23.6 fps in the tool (real time is 23.976). Separately, the tool's encoder error
+(intermittent: "ffmpeg encode failed after 2 frames", encoder exit code 0) happened twice in this
+round and not in 24 runs straight after; the tool now reports the exception that writing to the
+encoder raised, to find it next time.

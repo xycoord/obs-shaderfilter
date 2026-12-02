@@ -208,8 +208,16 @@ def denoise(src, dst, info, a):
     def reader():
         bi, eof = 0, False
         p = None if yuv else np.empty(fsize // 2, np.uint16)
+        read, prev_n = 0, None                           # frames read so far; in the previous chunk
         while not eof:
             in_free[bi].acquire()
+            # The previous chunk's last 2*TR frames (fewer at the clip's start) go in front of this
+            # one's: copied here, off the main thread (0.6 s per 20 s of 4K there), from a buffer
+            # the GPU only reads meanwhile.
+            if prev_n is not None:
+                c = min(2 * TR, read)
+                for dst_a, src_a in zip(ins[bi], ins[bi ^ 1]):
+                    dst_a[2 * TR - c:2 * TR] = src_a[2 * TR + prev_n - c:2 * TR + prev_n]
             n = 0
             while n < k:
                 j = 2 * TR + n
@@ -225,6 +233,7 @@ def denoise(src, dst, info, a):
                                     ins[bi][0][j:j + 1], info["range"] == "pc")
                 n += 1
             filled.put((bi, n, eof))
+            read, prev_n = read + n, n
             bi ^= 1
 
     # Two output buffers, so the GPU fills one while the writer empties the other. On the 4:2:2
@@ -241,6 +250,7 @@ def denoise(src, dst, info, a):
     to_write = queue.Queue()
     written = [0]
     enc_failed = threading.Event()
+    enc_error = [None]                           # what writing to the encoder raised
 
     def writer():
         yb, ub, vb = (np.empty((1, h, w), np.uint16), np.empty((1, h, w2), np.uint16), np.empty((1, h, w2), np.uint16))
@@ -257,7 +267,8 @@ def denoise(src, dst, info, a):
                         g.rgb_to_yuv422(outs[bi][0][f:f + 1], yb, ub, vb)
                         enc.stdin.write(yb.tobytes() + ub.tobytes() + vb.tobytes())
                     written[0] += 1
-            except OSError:                              # the encoder has gone: stop rather than hang
+            except OSError as e:                         # the encoder has gone: stop rather than hang
+                enc_error[0] = enc_error[0] or repr(e)
                 enc_failed.set()
             free[bi].release()
         try:
@@ -274,6 +285,10 @@ def denoise(src, dst, info, a):
     # last that has its TR frames of context after it (or to the end of the clip on the last chunk),
     # from where the previous chunk stopped. So every output frame sees the same TR frames either
     # side as a single run over the whole clip would give it, and chunking doesn't change the result.
+    # The calls stream: the carried frames stay on the GPU from the previous call (when a call fits
+    # one piece), so only the n new ones are uploaded and transformed. GIGDENOISE_STREAM=0 turns it off.
+    stream_on = os.environ.get("GIGDENOISE_STREAM", "1") != "0"
+    stream_carry = lambda c: c if stream_on else None
     start, done, carry, ob, prev = 0, 0, 0, 0, None
     t0 = time.time()
     recent = [(t0, 0)]
@@ -285,9 +300,7 @@ def denoise(src, dst, info, a):
         c1 = time.time()
         if prev is not None:
             pb, pn = prev
-            carry = min(2 * TR, start)
-            for dst_a, src_a in zip(ins[bi], ins[pb]):
-                dst_a[2 * TR - carry:2 * TR] = src_a[2 * TR + pn - carry:2 * TR + pn]
+            carry = min(2 * TR, start)           # (the reader has put them in front of this chunk)
             in_free[pb].release()                # the reader may refill it now
         c2 = time.time()
         end = start + n if eof else max(start + n - TR, done)
@@ -302,11 +315,11 @@ def denoise(src, dst, info, a):
             keep = (done - first, end - first)
             if v210:
                 denoisers.gpu_blend_v210(ins[bi][0][i0:2 * TR + n], w, info["range"] == "pc", keep=keep,
-                                         out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]))
+                                         out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]), carry=stream_carry(carry))
             elif yuv:
                 yi, ui, vi = (arr[i0:2 * TR + n] for arr in ins[bi])
                 denoisers.gpu_blend_yuv(yi, ui, vi, info["range"] == "pc", keep=keep,
-                                        out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]))
+                                        out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]), carry=stream_carry(carry))
             else:
                 denoisers.gpu_blend(ins[bi][0][i0:2 * TR + n], clog3_io=True, keep=keep, out=outs[ob][0][:m])
             c4 = time.time()
@@ -332,11 +345,13 @@ def denoise(src, dst, info, a):
         print(f"\r  {done}{of} frames, {fps:.1f} fps{eta}   ", end="", flush=True)
     to_write.put(None)
     wt.join()
+    if hasattr(g, "release_pool"):
+        g.release_pool()                         # the stream's frames and buffers on the GPU
     if enc_failed.is_set():
         dec.kill()
     if enc.wait() != 0 or enc_failed.is_set():
         dec.wait()
-        raise RuntimeError(f"ffmpeg encode failed after {written[0]} frames (exit code {enc.returncode})")
+        raise RuntimeError(f"ffmpeg encode failed after {written[0]} frames (exit code {enc.returncode}; writing to it raised {enc_error[0]})")
     if dec.wait() != 0:
         raise RuntimeError(f"ffmpeg decode failed (exit code {dec.returncode}); the output stops at frame {written[0]}")
     el = time.time() - t0

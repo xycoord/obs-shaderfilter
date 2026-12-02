@@ -416,7 +416,7 @@ fn was_seen(v: vec2<i32>) -> bool {
 fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>,
         @builtin(local_invocation_index) li: u32) {
     let bx = id.x; let by = id.y; let pi = id.z;
-    let cur = pairs[pi * 2u]; let rf = pairs[pi * 2u + 1u];
+    let cur = slot(pairs[pi * 2u]); let rf = slot(pairs[pi * 2u + 1u]);   // the frames' slots (see slot())
     tile_x0 = i32(wid.x * WX * 8u) - i32(P.offl);
     tile_y0 = i32(wid.y * WY * 8u) - i32(P.offl);
     if (CUR_TILE) {
