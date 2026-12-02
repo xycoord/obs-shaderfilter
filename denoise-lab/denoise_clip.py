@@ -132,11 +132,11 @@ def decoder(cmd):
         r, w = _winapi.CreatePipe(None, 1 << 20)
         rfd, wfd = msvcrt.open_osfhandle(r, os.O_RDONLY), msvcrt.open_osfhandle(w, 0)
         try:
-            proc = subprocess.Popen(cmd, stdout=wfd, creationflags=FF_PRIO)
+            proc = subprocess.Popen(cmd, stdout=wfd, stdin=subprocess.DEVNULL, creationflags=FF_PRIO)
         finally:
             os.close(wfd)
         return proc, os.fdopen(rfd, "rb", buffering=0)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, bufsize=0)
     return proc, proc.stdout
 
 
@@ -172,16 +172,21 @@ def denoise(src, dst, info, a):
     v210 = yuv and hasattr(g, "denoise_tiles_v210") and os.environ.get("GIGDENOISE_V210", "1") != "0"
     rw = denoisers.v210_row_words(w)
     raw_out = ["-c:v", "v210", "-f", "rawvideo"] if v210 else ["-f", "rawvideo", "-pix_fmt", "yuv422p10le"]
-    dec, dec_out = decoder(["ffmpeg", "-v", "error", *hw, *ss, "-i", str(src), *t, "-map", "0:v:0", "-fps_mode", "passthrough",
+    # (GIGDENOISE_DEC_THREADS / GIGDENOISE_ENC_THREADS cap ffmpeg's threads, for measuring)
+    dthr = ["-threads", os.environ["GIGDENOISE_DEC_THREADS"]] if os.environ.get("GIGDENOISE_DEC_THREADS") else []
+    ethr = ["-threads", os.environ["GIGDENOISE_ENC_THREADS"]] if os.environ.get("GIGDENOISE_ENC_THREADS") else []
+    dec, dec_out = decoder(["ffmpeg", "-v", "error", "-nostdin", *hw, *dthr, *ss, "-i", str(src), *t, "-map", "0:v:0", "-fps_mode", "passthrough",
                             *raw_out, "-"])
     # The frames are BT.709 legal range, and the input must say both: the output is tagged BT.709, and
     # with the input's matrix unstated ffmpeg converted it from BT.601 to BT.709 before encoding,
     # shifting colours (skin towards magenta, luma down 3-5 codes; fixed 2026-12-02).
-    enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv422p10le",
+    # -nostdin: without it ffmpeg also polls its standard input for keys, and now and then quit
+    # early (exit code 0) partway through a clip, so writing to it failed with OSError 22 (2026-12-02).
+    enc = subprocess.Popen(["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "yuv422p10le",
                             "-color_range", "tv", "-colorspace", "bt709",
                             "-s", f"{w}x{h}", "-r", info["fps"], "-i", "-", *ss, "-i", str(src), *t, "-map", "0:v"]
                            + (["-map", "1:a?"] if info["audio"] and a.codec != "raw" else [])
-                           + [*codec_args(a.codec), *(tail_args(info, a) if a.codec != "raw" else []), str(dst)],
+                           + [*codec_args(a.codec), *ethr, *(tail_args(info, a) if a.codec != "raw" else []), str(dst)],
                            stdin=subprocess.PIPE, bufsize=fsize, creationflags=FF_PRIO)
 
     # New frames read per GPU call. On a Mac the CPU and GPU share memory, and at 4K 24 frames a call

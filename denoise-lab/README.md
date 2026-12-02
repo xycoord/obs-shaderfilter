@@ -42,10 +42,10 @@ Pass several clips or a whole folder at once. On Windows you can also drag clips
 `--out FOLDER`, `--codec prores-fast|prores-lt|prores|prores-hq|dnxhr`, and `--start`/`--seconds`
 to try a short stretch first.
 
-What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 22 frames a second (a
-minute of 23.976 fps footage in about 1.1 minutes; 13.6 before the search and encoder work, with `--codec prores-lt`, whose encoder
-fills the CPU); 1080p several times faster. At 4K the GPU denoise is now the limit: about 90 % of
-the time is spent in GPU calls, with decoding and encoding running alongside on the CPU. The camera's samples go to the GPU as they are and
+What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 27 frames a second, faster
+than real time (a minute of 23.976 fps footage in under a minute; it was about 13 on 2026-12-01);
+1080p several times faster. At 4K the GPU denoise is the limit: about 90 % of the time is spent in
+GPU calls, with decoding and encoding running alongside on the CPU. The camera's samples go to the GPU as they are and
 come back as the editing codec's, so the CPU only decodes and encodes. The denoised picture
 matches what `gpu_blend_yuv` gives for the whole clip at once, frame for frame
 (`tests/test_denoise_clip.py`).

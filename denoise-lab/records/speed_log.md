@@ -948,3 +948,18 @@ half, whole-number sums inside nbr8/diag4, made no difference (363.3 against 363
   (275-278 ms; 16x4 280, 16x16 281, 8x8 284, 32x4 286, 32x8 290).
 - For reference: a 24-frame 4K call is now 0.755 s of GPU time alone (32 fps); the tool reaches
   27 fps, the rest being contention with ffmpeg's decoding and encoding on the CPU.
+
+### The encoder dropping out, found; and two small checks (2026-12-02, RTX 2070 SUPER)
+
+- **Encoder dropping out.** Now and then the tool stopped with "ffmpeg encode failed after N frames"
+  (2, 14...), the encoder having exited with code 0 partway through a clip; with the exception now
+  recorded, writing to it had raised OSError 22 (Windows' answer when a pipe's reader has gone).
+  ffmpeg polls standard input for key presses unless told `-nostdin`, and quits cleanly on 'q'. Both
+  of the tool's ffmpeg processes now run with `-nostdin` (and the decoder with an empty stdin). Before:
+  about 1 run in 15 failed through the day; after: 12 runs of 20 s of 4K in a row, all good
+  (26.7-27.3 fps, identical output).
+- **ffmpeg thread caps** (Fable): `GIGDENOISE_DEC_THREADS` / `GIGDENOISE_ENC_THREADS` (measuring).
+  6 and 6: 26.3 fps; 10 and 8: 26.8; encoder 4: 26.8; uncapped 26.9-27.0. Left uncapped.
+- **Ring sized to the call** rather than at least 36 frames: on the Mac the calls are 24 frames, and a
+  36-frame ring would have held half as much again as the planner budgets. A clip's first call is
+  shorter (nothing carried), so the second rebuilds the ring once.

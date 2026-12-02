@@ -157,6 +157,40 @@ matters for integrated GPUs, so it is irrelevant on the 2070.
 - Speeds are in seconds per megapixel-frame. A 1080p frame is about 2.07 megapixels, so frames per
   second at 1080p is 0.482 divided by the figure.
 
+## Latest from the RTX 2070 SUPER session (2026-12-02): read this first on the Mac
+
+The PC's clip tool went from about 13 to about 27 fps at 4K in two days, past real time. Everything
+is on this branch and in `records/speed_log.md` (the sections from "Clip tool on the RTX 2070 SUPER
+after the M1 Pro's" on). What touches Metal, and what to check there:
+
+- **Colour fix in the clip tool:** the encoder's input now says BT.709 (it was converted from BT.601,
+  skin towards magenta). Files made before 2026-12-02 need re-running; the test checks it.
+- **Encoder dropping out:** ffmpeg now runs with `-nostdin` (it polled standard input for keys and
+  sometimes quit early, exit code 0, OSError 22 on the next write).
+- **Defaults:** ProRes from `prores_aw` (`--codec prores-fast`) where there's no hardware encoder; the
+  Mac keeps ProRes LT on `prores_videotoolbox`. Frames come from ffmpeg as v210 (a third fewer bytes;
+  `gpu_blend_v210`); identical output on camera C-Log3 (v210 keeps samples within 4..1019).
+- **Search:** one-pass diamond sums for 8x8 blocks and one-pass diagonal polish (Metal keeps `sad()`
+  for the 16x16 polish, DIAG16, per the Mac's own measurement); dp4a sums and 16x8 workgroups are
+  Nvidia-only; the tried-vector list is now off on Nvidia too (it already was on Metal).
+- **Averaging (`degrain.wgsl`, not Metal's `degrain_px.wgsl`):** sharing written out per block, one
+  chroma weight total, cells in 256-px vertical strips (`STRIP`, Nvidia only; untried elsewhere).
+- **Planes:** on Vulkan the three planes are separate buffers and plane 0 is the brightness. Metal's
+  pixel-at-a-time planes keep their layout, but `forward*.wgsl` gained a binding (6, a one-word dummy
+  on Metal) and `degrain_px.wgsl` reads frames through `slot()`: **check Metal still gives the same
+  output** (`tests/test_denoise_clip.py`, `climb.py --vs`).
+- **Planner:** `_gpu_plan` now plans 18 bytes per pixel-frame plus 48 once (26 with Metal's 16-byte
+  planes) from measured figures, with the binding limit per plane; it was 32 and 64. On the Mac this
+  fits more frames per tile at the same budget, so tiling (and output, slightly) may change.
+- **Frame ring (`FrameStore`, `slot()`):** the clip tool passes `carry`, and the frames carried from
+  the previous call stay on the GPU (planes, pyramid, packed levels), so only new frames are uploaded
+  and transformed. Only when a call is one piece of whole frames. The ring is the call's size (24
+  frames on the Mac at k = 12). Same output. It should help the Mac more than the PC (half of each
+  Mac call's upload, forward and packing was context): **please measure**, and watch memory, since
+  the ring stays allocated between calls (it counts as free for the planner, like the pool).
+- **For the Mac to do:** pull, rebuild, run the test, `climb.py --vs` against a saved pre-merge
+  output, and time the tool on real 4K (`--start 60 --seconds 20 --timing`) against 7.5-9.3 fps.
+
 ## Latest from the RTX 2070 SUPER session (2026-12-01): read this first on the Mac
 
 The user's goal has moved from benchmark speed to using the denoiser on real projects. A summary

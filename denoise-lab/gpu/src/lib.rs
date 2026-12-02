@@ -669,9 +669,6 @@ thread_local! {
         std::cell::RefCell::new(std::mem::ManuallyDrop::new(None));
 }
 
-/// Ring size of a stream's frame store: the clip tool's calls are 2*TR + k frames (36 at 4K).
-const RING: usize = 36;
-
 fn store_bytes() -> u64 {
     STORE.with(|s| s.borrow().as_ref().map_or(0, |st| st.bytes))
 }
@@ -844,7 +841,9 @@ pub fn run(
     let mut store: Option<FrameStore> = None;
     let mut carry = 0usize;
     if let (Some(c), None) = (stream, &in_import) {
-        let ring = RING.max(t_len);
+        // The ring holds as many frames as the call (what the planner budgeted for): a clip's first
+        // call is shorter (no frames carried), so the second rebuilds it once, at full size.
+        let ring = t_len;
         let mut st = STORE.with(|s| s.borrow_mut().take())
             .filter(|st| st.key == (h, w, gpu.planes_px) && st.ring >= t_len)
             .unwrap_or_else(|| { drop_store(); FrameStore::new(gpu, h, w, ring) });
