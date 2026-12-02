@@ -717,3 +717,40 @@ compute (search and averaging), the 10 % of it the two tiles' overlap does twice
 with ffmpeg on the CPU. Ideas not yet tried: frames packed three 10-bit samples a word (v210-style)
 over PCIe and the pipes, a third less traffic (an estimated 3-5 %); a resident ring of raw frames
 on the GPU so context frames aren't re-sent (about a third of the upload).
+
+### Hill climb on the motion search (2026-12-02, RTX 2070 SUPER)
+
+Measure: the search's GPU time (`GIGDENOISE_PROFILE`) per call on one real 36-frame 4K chunk of the
+Gerry Farrow gig (24 kept, two column tiles, as the clip tool runs it), median of 3-5 calls, about
+1 % noise; variants loaded with `GIGDENOISE_WGSL_DIR`, compared alternately; every round's output
+compared byte for byte with the start. Start: full resolution 434.6 ms, coarser levels 111.0
+(1008-wide 84.5, 504-wide 21.4), 546 in all.
+
+Where full resolution's time went (variants with a part removed): diamond steps about 255 ms
+(about three one-pass neighbour reads a block: on real noisy footage the descent usually walks
+several pixels), predictors about 130, diagonal polish about 82. The 1008-wide level cost three
+times its share of pixels, because 8x8 blocks scored every candidate separately.
+
+| Round | Change | Full res. / coarser (ms) | Result |
+|---|---|---|---|
+| 1 | one-pass diamond neighbour sums for 8x8 blocks too (`nbr4_8`, integer SADs) | 433 / 87.1 | kept, identical |
+| 2 | the polish's 4 diagonals in one pass (`diag4`), not four `sad()` calls | 411-414 / 87.9 | kept, identical |
+| 3 | the same for 8x8 blocks (`diag4_8`) | 410-412 / 79.4 | kept, identical |
+| 4 | reference rows of the passes read in word pairs (`lum2`) | 413-414 / 81.7 | undone |
+| 5 | byte-difference sums with `dot4U8Packed` (dp4a), not 16-bit lanes | 378.4 / 77.8 | kept, identical; Nvidia only |
+| 6 | integer early-exit threshold in `sad()` instead of a float compare per row | 379-382 / 78.6 | undone |
+| 7 | workgroups 16x8 (16x4 378-381; 16x16 374, 32x4 373, 32x8 376, 8x8 377, 8x16 379, 32x2 393, 8x4 416) | 369-372 / 76.5 | kept, identical; Nvidia only |
+| 8 | the passes load each reference row one row ahead | 374 / 76.6 | undone |
+
+Built in: 367.4 / 76.4 ms, 444 in all (−18.7 %, against a 20 % target, stopped after the 8-round
+budget with the last two rounds flat). Output identical on the real chunk and on `climb.py` at
+1080p and 4K; with the old and new shader under the Intel settings (`GIGDENOISE_SEARCH_INT=0
+GIGDENOISE_SEARCH_TILE=0`, 8x8) and the integer settings without dp4a (`GIGDENOISE_SEARCH_DOT4=0`,
+16x4) the output is identical too, so other GPUs' results don't change (their speed is unmeasured:
+rounds 1-3 reach Metal, and round 2 every platform). `climb.py`: 1080p 0.0056 s/MP (89 fps), 4K
+0.0062 (19.4 fps). Clip tool on 20 s of 4K: 17.5-17.8 → 19.1-19.3 fps, same output.
+
+`tests/test_denoise_clip.py` failed once (the tool exited with an error on its ProRes LT run, error
+not captured) and then passed 4 times, with 9 more good runs of the tool on its clip; with this
+morning's DNxHR hang (before these changes) it points at an intermittent encoder-side failure. The
+test now prints the tool's output when that happens.

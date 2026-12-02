@@ -44,6 +44,8 @@ fn absdiff4(a: u32, b: u32) -> u32 {
     return (a ^ m) - (b ^ m);
 }
 // A word's four byte differences added into two 16-bit lanes (a 16x16 block's total fits a lane).
+// On Nvidia lib.rs swaps these two for dot4U8Packed(d, 0x01010101u) and a plain sum (one dp4a
+// instruction a word; full-resolution search 9 % faster on an RTX 2070 SUPER, same totals).
 fn lanes(d: u32) -> u32 { return (d & 0x00FF00FFu) + ((d >> 8u) & 0x00FF00FFu); }
 fn lane_sum(acc: u32) -> u32 { return (acc & 0xFFFFu) + (acc >> 16u); }
 
@@ -289,10 +291,109 @@ fn nbr8(cur: u32, rf: u32, ox: i32, oy: i32, c: vec2<i32>) -> Nbr {
     return Nbr(a * 102.0 / 256.0, b * 102.0 / 256.0);  // as sad(): s * 102 / bb
 }
 
+// The 4 diagonal neighbours of c alone, in nbr8's diagonal order (1,1), (-1,-1), (1,-1), (-1,1),
+// for the final polish: one pass over the 18 reference rows instead of four sad() calls.
+fn diag4(cur: u32, rf: u32, ox: i32, oy: i32, c: vec2<i32>) -> vec4<f32> {
+    let rx = ox + c.x; let ry = oy + c.y;
+    let s0 = u32((rx - 1) & 3);
+    var ri = lum_at(rf, (rx - 1 + LPAD) / 4 - LPADW, ry - 1);
+    let w4 = lum_w4p();
+    var b = vec4(0.0);
+    var cm = vec4(0u);
+    var c0 = cur_row(cur, ox, oy, 0);
+    for (var rr = -1; rr <= 16; rr++) {
+        let w = vec4(lum[ri], lum[ri + 1u], lum[ri + 2u], lum[ri + 3u]);
+        let v = vec2(lum[ri + 4u], lum[ri + 5u]);
+        let L = align4(w, v, s0); let R = align4(w, v, s0 + 2u);
+        var cp = vec4(0u);
+        if (rr + 1 <= 15) { cp = cur_row(cur, ox, oy, rr + 1); }
+        if (rr <= 14) { b.z = acc_row(b.z, cp, R); b.y = acc_row(b.y, cp, L); }   // (1, -1), (-1, -1)
+        if (rr >= 1) { b.x = acc_row(b.x, cm, R); b.w = acc_row(b.w, cm, L); }    // (1, 1), (-1, 1)
+        if (rr >= 0) { cm = c0; }
+        c0 = cp;
+        ri += w4;
+    }
+    if (SAD_INT) { return b * K16; }
+    return b * 102.0 / 256.0;
+}
+
+// ---- The same for the coarser levels' 8x8 blocks (integer SADs only) ----
+// The 4 diamond neighbours of c in one pass over the 10 reference rows, each row's 10 pixels from
+// one four-word read. Integer sums are exact in any order, so the totals equal sad()'s.
+fn nbr_fast8(ox: i32, oy: i32, c: vec2<i32>) -> bool {
+    let rx = ox + c.x; let ry = oy + c.y;
+    return SAD_INT && P.bsl == 8u && (ox & 3) == 0 && min(min(ox, rx - 1), min(oy, ry - 1)) >= -LPAD
+        && max(ox + 12, rx + 20) <= 4 * i32((P.wl + 3u) / 4u) + LPAD && max(oy, ry + 1) + 8 <= i32(P.hl) + LPAD;
+}
+// Two words of pixels starting t bytes (0..5) into the four words w.
+fn align2(w: vec4<u32>, t: u32) -> vec2<u32> {
+    let a = select(w.xy, w.yz, t >= 4u);
+    let b = select(w.yz, w.zw, t >= 4u);
+    let sh = (t & 3u) * 8u;
+    return select((a >> vec2(sh)) | (b << vec2(32u - sh)), a, sh == 0u);
+}
+fn row8(c: vec2<u32>, r: vec2<u32>) -> u32 { return lane_sum(lanes(absdiff4(c.x, r.x)) + lanes(absdiff4(c.y, r.y))); }
+fn cur_row2(cur: u32, ox: i32, oy: i32, j: i32) -> vec2<u32> {
+    if (CUR_TILE) {
+        let i = u32(oy + j - tile_y0) * TW + u32(ox - tile_x0) / 4u;
+        return vec2(tile[i], tile[i + 1u]);
+    }
+    let i = lum_at(cur, (ox + LPAD) / 4 - LPADW, oy + j);
+    return vec2(lum[i], lum[i + 1u]);
+}
+fn nbr4_8(cur: u32, rf: u32, ox: i32, oy: i32, c: vec2<i32>) -> vec4<f32> {
+    let rx = ox + c.x; let ry = oy + c.y;
+    let s0 = u32((rx - 1) & 3);
+    var ri = lum_at(rf, (rx - 1 + LPAD) / 4 - LPADW, ry - 1);
+    let w4 = lum_w4p();
+    var a = vec4(0u);
+    var cm = vec2(0u);
+    var c0 = cur_row2(cur, ox, oy, 0);
+    for (var rr = -1; rr <= 8; rr++) {
+        let w = vec4(lum[ri], lum[ri + 1u], lum[ri + 2u], lum[ri + 3u]);
+        let L = align2(w, s0); let M = align2(w, s0 + 1u); let R = align2(w, s0 + 2u);
+        var cp = vec2(0u);
+        if (rr + 1 <= 7) { cp = cur_row2(cur, ox, oy, rr + 1); }
+        if (rr <= 6) { a.w += row8(cp, M); }                        // (0, -1)
+        if (rr >= 0 && rr <= 7) { a.x += row8(c0, R); a.y += row8(c0, L); }  // (1, 0), (-1, 0)
+        if (rr >= 1) { a.z += row8(cm, M); }                        // (0, 1)
+        if (rr >= 0) { cm = c0; }
+        c0 = cp;
+        ri += w4;
+    }
+    return vec4<f32>(a) * K8;
+}
+// The 4 diagonal neighbours of c for 8x8 blocks, in diag4's order.
+fn diag4_8(cur: u32, rf: u32, ox: i32, oy: i32, c: vec2<i32>) -> vec4<f32> {
+    let rx = ox + c.x; let ry = oy + c.y;
+    let s0 = u32((rx - 1) & 3);
+    var ri = lum_at(rf, (rx - 1 + LPAD) / 4 - LPADW, ry - 1);
+    let w4 = lum_w4p();
+    var b = vec4(0u);
+    var cm = vec2(0u);
+    var c0 = cur_row2(cur, ox, oy, 0);
+    for (var rr = -1; rr <= 8; rr++) {
+        let w = vec4(lum[ri], lum[ri + 1u], lum[ri + 2u], lum[ri + 3u]);
+        let L = align2(w, s0); let R = align2(w, s0 + 2u);
+        var cp = vec2(0u);
+        if (rr + 1 <= 7) { cp = cur_row2(cur, ox, oy, rr + 1); }
+        if (rr <= 6) { b.z += row8(cp, R); b.y += row8(cp, L); }   // (1, -1), (-1, -1)
+        if (rr >= 1) { b.x += row8(cm, R); b.w += row8(cm, L); }   // (1, 1), (-1, 1)
+        if (rr >= 0) { cm = c0; }
+        c0 = cp;
+        ri += w4;
+    }
+    return vec4<f32>(b) * K8;
+}
+
 // NBR8: the diamond steps score their 4 neighbours in one nbr8 pass (8-9 % faster full-resolution
 // search on an RTX 2070 SUPER, identical output). NBR_DIAG: the pass also keeps the 4 diagonal
 // sums for the polish; that was 17 % slower (twice the arithmetic, no early exit), so it is off.
 // On an M1 Pro NBR8 was slower with float sums and 11 % faster with SAD_INT; NBR_DIAG 30 % slower.
+// With NBR8, the polish scores its 4 diagonals in one diag4 pass instead (full-resolution search
+// 436 -> 412 ms on a real 4K chunk on an RTX 2070 SUPER), and with SAD_INT the coarser levels' 8x8
+// blocks get the same two passes (nbr4_8, diag4_8: coarser levels 111 -> 79 ms). Same output: the
+// sums equal sad()'s.
 const NBR8: bool = true;
 const NBR_DIAG: bool = false;
 const NSEEN: u32 = 16u;
@@ -358,6 +459,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
         var improved = false;
         nb_ok = NBR8 && nbr_fast(ox, oy, centre);
         if (nb_ok) { nb = nbr8(cur, rf, ox, oy, centre); nb_c = centre; }
+        else if (NBR8 && nbr_fast8(ox, oy, centre)) { nb.a = nbr4_8(cur, rf, ox, oy, centre); nb_c = centre; nb_ok = true; }
         for (var k = 0u; k < 4u; k++) {
             let c = clamp(centre + dia[k], vec2(-lim), vec2(lim));
             if (was_seen(c)) { continue; }
@@ -369,7 +471,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
     }
     let centre = best;
     if (!NBR_DIAG) {
-        nb_ok = false;
+        nb_ok = NBR8 && nbr_fast(ox, oy, centre);
+        if (nb_ok) { nb.b = diag4(cur, rf, ox, oy, centre); }
+        else if (NBR8 && nbr_fast8(ox, oy, centre)) { nb.b = diag4_8(cur, rf, ox, oy, centre); nb_ok = true; }
     } else if (!(nb_ok && all(nb_c == centre))) {
         nb_ok = NBR8 && nbr_fast(ox, oy, centre);
         if (nb_ok) { nb = nbr8(cur, rf, ox, oy, centre); }

@@ -66,8 +66,9 @@ with tempfile.TemporaryDirectory() as d:
     #    was BT.709 made ffmpeg convert from BT.601: skin went towards magenta, Y down 3-5 codes.)
     for codec in ("prores-fast", "prores-lt", "dnxhr"):
         out = d_ / f"clip_{codec}"
-        subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), str(src), "--out", str(out), "--codec", codec],
-                       check=True, capture_output=True)
+        r = subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), str(src), "--out", str(out), "--codec", codec],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, f"denoise_clip.py --codec {codec} failed:\n{r.stdout[-2000:]}\n{r.stderr[-4000:]}"
         dec = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-i", str(out / "clip_dn.mov"), "-map", "0:v", "-f", "rawvideo",
                                             "-pix_fmt", "yuv422p10le", "-"], capture_output=True, check=True).stdout, "<u2")
         a, b = got.reshape(N, -1).astype(np.float64), dec.reshape(N, -1).astype(np.float64)

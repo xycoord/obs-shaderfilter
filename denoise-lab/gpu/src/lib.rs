@@ -216,7 +216,10 @@ impl Gpu {
             let shape: (u32, u32) = std::env::var(format!("GIGDENOISE_WG_{name}")).ok()
                 .and_then(|v| { let (a, b) = v.split_once(',')?; Some((a.parse().ok()?, b.parse().ok()?)) })
                 .unwrap_or(match name {
-                    "search" if nv || info.backend == wgpu::Backend::Metal => (16, 4),
+                    // After the one-pass diagonals and dp4a sums, 16x8 beat 16x4 on an RTX 2070
+                    // SUPER (real 4K chunk: 369-372 against 378-381 ms; 16x16 374, 32x8 376, 8x8 377)
+                    "search" if nv => (16, 8),
+                    "search" if info.backend == wgpu::Backend::Metal => (16, 4),
                     // 256-thread workgroups made blur4's y pass twice as fast as 64 or 128 threads on
                     // an M1 Pro, whatever their shape; its x pass is the same either way.
                     "blur4x" | "blur4y" => (16, 16),
@@ -237,6 +240,10 @@ impl Gpu {
             // quality and real-footage gain unchanged); untried on Intel, so Metal and Nvidia only.
             // GIGDENOISE_SEARCH_INT=0/1 overrides.
             let search_int = std::env::var("GIGDENOISE_SEARCH_INT").map(|v| v == "1").unwrap_or(info.backend == wgpu::Backend::Metal || nv);
+            // The integer SADs' byte sums with dot4U8Packed (dp4a): full-resolution search 9 % faster
+            // on an RTX 2070 SUPER, same totals. Nvidia only: Metal has no such instruction (naga
+            // would emulate it). GIGDENOISE_SEARCH_DOT4=0/1 overrides.
+            let dot4 = search_int && std::env::var("GIGDENOISE_SEARCH_DOT4").map(|v| v == "1").unwrap_or(nv);
             let desc = wgpu::ShaderModuleDescriptor {
                 label: Some(name),
                 source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}")
@@ -256,7 +263,11 @@ impl Gpu {
                     .replace("var<private> seen: array<vec2<i32>, 16>;", if metal { "var<private> seen: array<vec2<i32>, 1>;" } else { "var<private> seen: array<vec2<i32>, 16>;" })
                     .replace("const NBR8: bool = true;", if metal && !search_int { "const NBR8: bool = false;" } else { "const NBR8: bool = true;" })
                     .replace("const SAD_INT: bool = false;", &format!("const SAD_INT: bool = {search_int};"))
-                    .replace("const VEC_REF: bool = false;", &format!("const VEC_REF: bool = {search_int};")).into()),
+                    .replace("const VEC_REF: bool = false;", &format!("const VEC_REF: bool = {search_int};"))
+                    .replace("fn lanes(d: u32) -> u32 { return (d & 0x00FF00FFu) + ((d >> 8u) & 0x00FF00FFu); }",
+                        if dot4 { "fn lanes(d: u32) -> u32 { return dot4U8Packed(d, 0x01010101u); }" } else { "fn lanes(d: u32) -> u32 { return (d & 0x00FF00FFu) + ((d >> 8u) & 0x00FF00FFu); }" })
+                    .replace("fn lane_sum(acc: u32) -> u32 { return (acc & 0xFFFFu) + (acc >> 16u); }",
+                        if dot4 { "fn lane_sum(acc: u32) -> u32 { return acc; }" } else { "fn lane_sum(acc: u32) -> u32 { return (acc & 0xFFFFu) + (acc >> 16u); }" }).into()),
             };
             // GIGDENOISE_SUB="old=>new|||old2=>new2": text substitutions in every shader (measuring only).
             let desc = match std::env::var("GIGDENOISE_SUB") {
