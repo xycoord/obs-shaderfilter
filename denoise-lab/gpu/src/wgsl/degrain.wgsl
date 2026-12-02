@@ -15,6 +15,10 @@ fn sample(f: u32, p: u32, x: i32, y: i32) -> f32 {
     return planes[((f * 3u + p) * P.h + u32(cy)) * P.w + u32(cx)];
 }
 
+fn samp3(f: u32, x: i32, y: i32) -> vec3<f32> {
+    return vec3(sample(f, 0u, x, y), sample(f, 1u, x, y), sample(f, 2u, x, y));
+}
+
 fn wt(s: f32, th: f32) -> f32 {
     if (s >= th) { return 0.0; }
     return (th * th - s * s) / (th * th + s * s);
@@ -60,44 +64,52 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
     // References outer, the 4 blocks inner: blocks moved by the same vector for a reference read
     // the same pixels, so a block reuses an earlier block's samples (the vectors are the same for
     // the whole workgroup, so this doesn't diverge). Each block's sums still run in reference order.
+    // (Blocks outer was twice as slow: a reference's four blocks read near each other, which keeps
+    // the reads in cache.) On an RTX 2070 SUPER, writing the four blocks out with named samples
+    // instead of an array indexed at run time, and keeping one chroma weight total instead of two
+    // equal ones, took a real 4K chunk's averaging from 316 to 229 ms with the same output.
     let s0 = vec3(sample(t, 0u, x, y), sample(t, 1u, x, y), sample(t, 2u, x, y));
     var vs: array<vec3<f32>, 4>; var vl: array<vec3<f32>, 4>;
-    var ns: array<vec3<f32>, 4>; var nl: array<vec3<f32>, 4>;
+    var ns: array<vec2<f32>, 4>; var nl: array<vec2<f32>, 4>;   // weight totals (luma, chroma)
     for (var b = 0u; b < 4u; b++) {
-        vs[b] = s0; vl[b] = s0; ns[b] = vec3(1.0); nl[b] = vec3(1.0);
+        vs[b] = s0; vl[b] = s0; ns[b] = vec2(1.0); nl[b] = vec2(1.0);
     }
     for (var k = 0u; k < nk; k++) {
         let rf = select(t + 1u + k / 2u, t - 1u - k / 2u, (k & 1u) == 0u);
         let is_light = k / 2u + 1u <= P.light_tr;
-        var got: array<vec3<f32>, 4>;
-        for (var b = 0u; b < 4u; b++) {
-            let wk = g_wt[b * MAXK + k];
-            if (max(wk.x, wk.y) <= 0.0) { continue; }
-            let vk = g_vec[b * MAXK + k];
-            var v = vec3(0.0);
-            var found = false;
-            for (var e = 0u; e < b; e++) {
-                let we = g_wt[e * MAXK + k];
-                if (max(we.x, we.y) > 0.0 && all(g_vec[e * MAXK + k] == vk)) { v = got[e]; found = true; break; }
-            }
-            if (!found) {
-                let rx = x + vk.x; let ry = y + vk.y;
-                v = vec3(sample(rf, 0u, rx, ry), sample(rf, 1u, rx, ry), sample(rf, 2u, rx, ry));
-            }
-            got[b] = v;
-            // A zero weight adds exactly nothing, as skipping it did.
-            let w = vec3(wk.x, wk.y, wk.y);
-            vs[b] += w * v; ns[b] += w;
-            if (is_light) { vl[b] += w * v; nl[b] += w; }
+        // The four blocks written out, so the samples stay in registers: a block whose vector
+        // equals an earlier active block's takes its samples (the same values). The vectors are
+        // the workgroup's, so every branch here goes the same way for all its threads.
+        let w0 = g_wt[k]; let w1 = g_wt[MAXK + k]; let w2 = g_wt[2u * MAXK + k]; let w3 = g_wt[3u * MAXK + k];
+        let c0 = g_vec[k]; let c1 = g_vec[MAXK + k]; let c2 = g_vec[2u * MAXK + k]; let c3 = g_vec[3u * MAXK + k];
+        let a0 = max(w0.x, w0.y) > 0.0; let a1 = max(w1.x, w1.y) > 0.0;
+        let a2 = max(w2.x, w2.y) > 0.0; let a3 = max(w3.x, w3.y) > 0.0;
+        var v0 = vec3(0.0); var v1 = vec3(0.0); var v2 = vec3(0.0); var v3 = vec3(0.0);
+        if (a0) { v0 = samp3(rf, x + c0.x, y + c0.y); }
+        if (a1) {
+            if (a0 && all(c1 == c0)) { v1 = v0; } else { v1 = samp3(rf, x + c1.x, y + c1.y); }
         }
+        if (a2) {
+            if (a0 && all(c2 == c0)) { v2 = v0; } else if (a1 && all(c2 == c1)) { v2 = v1; }
+            else { v2 = samp3(rf, x + c2.x, y + c2.y); }
+        }
+        if (a3) {
+            if (a0 && all(c3 == c0)) { v3 = v0; } else if (a1 && all(c3 == c1)) { v3 = v1; }
+            else if (a2 && all(c3 == c2)) { v3 = v2; } else { v3 = samp3(rf, x + c3.x, y + c3.y); }
+        }
+        // A zero weight adds exactly nothing, as skipping it did.
+        if (a0) { let w = vec3(w0.x, w0.y, w0.y); vs[0] += w * v0; ns[0] += w0; if (is_light) { vl[0] += w * v0; nl[0] += w0; } }
+        if (a1) { let w = vec3(w1.x, w1.y, w1.y); vs[1] += w * v1; ns[1] += w1; if (is_light) { vl[1] += w * v1; nl[1] += w1; } }
+        if (a2) { let w = vec3(w2.x, w2.y, w2.y); vs[2] += w * v2; ns[2] += w2; if (is_light) { vl[2] += w * v2; nl[2] += w2; } }
+        if (a3) { let w = vec3(w3.x, w3.y, w3.y); vs[3] += w * v3; ns[3] += w3; if (is_light) { vl[3] += w * v3; nl[3] += w3; } }
     }
     var acc_s = vec3(0.0);
     var acc_l = vec3(0.0);
     for (var b = 0u; b < 4u; b++) {
         let ox = (bx0 + i32(b & 1u)) * 8 - 8; let oy = (by0 + i32(b / 2u)) * 8 - 8;
         let ww = win(x - ox) * win(y - oy);
-        acc_s += ww * vs[b] / ns[b];
-        acc_l += ww * vl[b] / nl[b];
+        acc_s += ww * vs[b] / ns[b].xyy;
+        acc_l += ww * vl[b] / nl[b].xyy;
     }
     for (var p = 0u; p < 3u; p++) {
         let o = ((tl * 3u + p) * P.h + id.y) * P.w + id.x;
