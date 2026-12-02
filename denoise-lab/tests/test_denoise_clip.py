@@ -86,6 +86,10 @@ with tempfile.TemporaryDirectory() as d:
         means = [float(np.mean(b[:, s] - a[:, s])) for s in (slice(0, ny), slice(ny, ny + nc), slice(ny + nc, None))]
         print(f"{codec}: mean shift Y {means[0]:+.2f}, Cb {means[1]:+.2f}, Cr {means[2]:+.2f} codes")
         assert max(map(abs, means)) < 0.5, f"{codec} shifts the colour"
+        tag = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=comment", "-of", "default=nw=1:nk=1",
+                              str(out / "clip_dn.mov")], capture_output=True, text=True).stdout.strip()
+        assert tag.startswith("gigdenoise denoise_clip "), f"{codec}: no version stamp in the comment tag ({tag!r})"
+    print(f"version stamp: {tag}")
 
     # 4. Selects (--edl): a file of the clip's full length in which the EDL's ranges are denoised
     #    exactly as in a whole-clip run (each decoded with its TR frames of context) and the rest is

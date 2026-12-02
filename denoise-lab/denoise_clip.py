@@ -111,6 +111,24 @@ def tail_args(info, a):
     return (["-c:a", "pcm_s24le"] if info["audio"] else []) + (["-timecode", tc] if tc else [])
 
 
+def stamp(a, segments=None):
+    """A note for the output file's comment tag (Resolve shows it in the clip's metadata), so a file
+    can be traced to the tool version and settings that made it, e.g. files from before the colour
+    fix of 2026-12-02. The commit is the repository's (with "+changes" when the tree differs)."""
+    lab = Path(__file__).resolve().parent
+    try:
+        rev = subprocess.run(["git", "-C", str(lab), "rev-parse", "--short", "HEAD"], capture_output=True,
+                             text=True, timeout=10).stdout.strip() or "unknown"
+        dirty = subprocess.run(["git", "-C", str(lab), "status", "--porcelain", "--untracked-files=no"],
+                               capture_output=True, text=True, timeout=10).stdout.strip()
+        rev += "+changes" if dirty else ""
+    except (OSError, subprocess.SubprocessError):
+        rev = "unknown"
+    switches = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("GIGDENOISE_"))
+    return (f"gigdenoise denoise_clip {rev}, {time.strftime('%Y-%m-%d')}, {a.codec}"
+            + (f", selects ({len(segments)} ranges)" if segments else "") + (f", {switches}" if switches else ""))
+
+
 def convert_only(src, dst, info, a):
     ss, t = trim(a)
     rng = "" if info["range"] == "tv" else ",scale=in_range=pc:out_range=tv"
@@ -291,7 +309,8 @@ def denoise(src, dst, info, a, segments=None):
                             "-color_range", "tv", "-colorspace", "bt709",
                             "-s", f"{w}x{h}", "-r", info["fps"], "-i", "-", *ss, "-i", str(src), *t, "-map", "0:v"]
                            + (["-map", "1:a?"] if info["audio"] and a.codec != "raw" else [])
-                           + [*codec_args(a.codec), *ethr, *(tail_args(info, a) if a.codec != "raw" else []), str(dst)],
+                           + [*codec_args(a.codec), *ethr, *(tail_args(info, a) if a.codec != "raw" else []),
+                              *(["-metadata", f"comment={stamp(a, segments)}"] if a.codec != "raw" else []), str(dst)],
                            stdin=subprocess.PIPE, bufsize=fsize, creationflags=FF_PRIO)
 
     # New frames read per GPU call. On a Mac the CPU and GPU share memory, and at 4K 24 frames a call

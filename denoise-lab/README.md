@@ -50,6 +50,16 @@ come back as the editing codec's, so the CPU only decodes and encodes. The denoi
 matches what `gpu_blend_yuv` gives for the whole clip at once, frame for frame
 (`tests/test_denoise_clip.py`).
 
+Each denoised file says what made it in its comment tag (in Resolve: the clip's metadata), e.g.
+`gigdenoise denoise_clip d0d9b35, 2026-12-02, prores-fast`: the tool's commit (`+changes` when the
+code differed from it), the date, the codec, and any `GIGDENOISE_` switches set. Files without it
+are from before 2026-12-02 and may have the colour shift fixed that day.
+
+`GIGDENOISE_CHAIN=1` (try it on a clip first): farther frames start their motion search from the
+nearer frame's vectors and skip the coarse levels; about 4 % faster (27.8 fps against 26.7 at 4K)
+and slightly more noise removed on the real test footage, but the output changes a little, so it's
+off by default (`records/speed_log.md`).
+
 ### Denoising only what the edit uses
 
 A gig's footage is mostly unused, so you can edit first and denoise only the shots in the edit:
