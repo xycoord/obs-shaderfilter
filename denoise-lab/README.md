@@ -51,6 +51,31 @@ come back as the editing codec's, so the CPU only decodes and encodes. The denoi
 matches what `gpu_blend_yuv` gives for the whole clip at once, frame for frame
 (`tests/test_denoise_clip.py`).
 
+### Denoising only what the edit uses
+
+A gig's footage is mostly unused, so you can edit first and denoise only the shots in the edit:
+
+1. **Something to edit with.** On a Mac, edit the camera files directly. On Windows, where free
+   Resolve can't open them, make small proxies first:
+   `denoise_clip.py "E:\gig" --proxy` writes `E:\gig\proxies\<name>.mov` for each clip: 1920 wide,
+   ProRes 422 Proxy, with the camera's timecode and audio (about 0.18 GB a minute, about 3x real
+   time on the PC).
+2. **Edit** in Resolve, then export the timeline as an EDL (File > Export > Timeline, format EDL).
+3. **Denoise the selects:** `denoise_clip.py "E:\gig" --edl cut.edl` writes `E:\gig\denoised\<name>.mov`
+   for each clip the edit uses. Each keeps the camera clip's full length, timecode and audio, so it
+   lines up exactly; the shots plus 2 seconds of handles either side (`--handles`) are denoised, and
+   everything else is black, which costs next to no time or disk. Each denoised frame is exactly
+   what denoising the whole clip gives it. Clips the edit doesn't use are skipped.
+4. **Relink** the clips in Resolve to the `denoised` folder (in the media pool, select them, then
+   right-click > Relink Selected Clips). The denoised files have the proxies' names, so Resolve can
+   match them by name. If you extend a shot past its handles you'll see black: run step 3 again with
+   the new EDL (`--overwrite`).
+
+On a 40-second 4K test with two shots (100 frames), the selects file was 201 MB and took 15 s,
+against 1239 MB and 34 s for the whole clip. The EDL's clip names can be the camera files', the
+proxies' or this tool's (`_dn`, `_conv`, `_proxy` suffixes are ignored). Not yet tried inside Resolve
+itself: please check a relink on a short project first.
+
 Setup: `python3 -m venv .venv && . .venv/bin/activate && pip install vapoursynth vapoursynth-mvtools vapoursynth-bm3d scikit-image scipy numpy colour-science`
 
 ## Data (not committed)
