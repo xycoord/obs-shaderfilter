@@ -1,7 +1,7 @@
 """Denoise camera clips on the GPU and write files ready to edit in DaVinci Resolve.
 
 For Canon R50 V clips (10-bit 4:2:2 HEVC, C-Log3 / Cinema Gamut). Each clip is denoised with the
-lab's GPU temporal denoiser (gpu_blend_yuv) and written as a 10-bit 4:2:2 ProRes 422 LT .mov,
+lab's GPU temporal denoiser (gpu_blend_yuv) and written as a 10-bit 4:2:2 ProRes 422 .mov,
 still in C-Log3 / Cinema Gamut so grading works exactly as before, with the camera's audio, frame
 rate and timecode. Free Resolve on Windows can't open the camera's 10-bit 4:2:2 HEVC but can open
 these (--no-denoise only converts, which is quicker); on a Mac, where free Resolve opens the camera
@@ -9,7 +9,7 @@ files itself, the hardware ProRes encoder is used. --codec picks a larger, highe
 DNxHR HQX instead (sizes in CODECS below).
 
 Usage (from denoise-lab/, with the venv's Python):
-    python denoise_clip.py CLIP_OR_FOLDER [more ...] [--out FOLDER] [--codec prores-lt|prores|prores-hq|dnxhr]
+    python denoise_clip.py CLIP_OR_FOLDER [more ...] [--out FOLDER] [--codec prores-fast|prores-lt|prores|prores-hq|dnxhr]
                            [--no-denoise] [--start SECONDS] [--seconds SECONDS] [--overwrite]
 Results go next to each clip (or into --out) as <name>_dn.mov (<name>_conv.mov with
 --no-denoise). Needs ffmpeg and ffprobe on PATH.
@@ -40,11 +40,20 @@ def encoders():
 # Editing codecs, all 10-bit 4:2:2. Size per minute of 4K 23.976 fps, measured on a denoised gig
 # clip (a noisy one is 15-27 % bigger in ProRes; DNxHR's rate is fixed), and luma PSNR against the
 # picture they were made from: the camera's HEVC is about 1.0 GB/min.
-#   prores-lt   ProRes 422 LT   2.1 GB/min   56.5 dB   (default)
-#   prores      ProRes 422      3.0 GB/min   58.3 dB
-#   prores-hq   ProRes 422 HQ   3.9 GB/min   59.7 dB
-#   dnxhr       DNxHR HQX       5.0 GB/min
+#   prores-fast  ProRes 422 from ffmpeg's prores_aw   1.9 GB/min   59.5 dB   (default without a
+#                hardware ProRes encoder: 87 fps on the i5-13500 against 21 for prores_ks LT)
+#   prores-lt    ProRes 422 LT   2.1-2.2 GB/min   56.5-58.8 dB   (default on a Mac, in hardware)
+#   prores       ProRes 422      3.0-3.1 GB/min   58.3-61.7 dB
+#   prores-hq    ProRes 422 HQ   3.9 GB/min   59.7 dB
+#   dnxhr        DNxHR HQX       5.0 GB/min
+# (prores_aw sets quality, not bit rate: its profile 2 lands between prores_ks's LT and 422 in size
+# with luma 0.7 dB better than LT and chroma 0.2 dB worse. Second figures from 5 s of raw denoised
+# output of the Gerry Farrow gig, 2026-12-02.)
 CODECS = {"prores-lt": ("lt", "1"), "prores": ("standard", "2"), "prores-hq": ("hq", "3")}
+
+
+def default_codec():
+    return "prores-lt" if "prores_videotoolbox" in encoders() else "prores-fast"
 
 
 def codec_args(codec):
@@ -56,6 +65,8 @@ def codec_args(codec):
         return ["-c:v", "rawvideo", "-f", "rawvideo"]
     if codec == "dnxhr":
         return ["-c:v", "dnxhd", "-profile:v", "dnxhr_hqx", *tags]
+    if codec == "prores-fast":
+        return ["-c:v", "prores_aw", "-profile:v", "2", *tags]
     vt, ks = CODECS[codec]
     if "prores_videotoolbox" in encoders():
         return ["-c:v", "prores_videotoolbox", "-profile:v", vt, *tags]
@@ -214,21 +225,30 @@ def denoise(src, dst, info, a):
     free = [threading.Semaphore(1), threading.Semaphore(1)]
     to_write = queue.Queue()
     written = [0]
+    enc_failed = threading.Event()
 
     def writer():
         yb, ub, vb = (np.empty((1, h, w), np.uint16), np.empty((1, h, w2), np.uint16), np.empty((1, h, w2), np.uint16))
         while (job := to_write.get()) is not None:
             bi, a0, a1 = job
-            for f in range(a0, a1):
-                if yuv:                                  # already legal-range 4:2:2 from the GPU
-                    for plane in outs[bi]:               # holding the kept frames from index 0
-                        enc.stdin.write(plane[f - a0].data)
-                else:
-                    g.rgb_to_yuv422(outs[bi][0][f:f + 1], yb, ub, vb)
-                    enc.stdin.write(yb.tobytes() + ub.tobytes() + vb.tobytes())
-                written[0] += 1
+            try:
+                for f in range(a0, a1):
+                    if enc_failed.is_set():
+                        break
+                    if yuv:                              # already legal-range 4:2:2 from the GPU
+                        for plane in outs[bi]:           # holding the kept frames from index 0
+                            enc.stdin.write(plane[f - a0].data)
+                    else:
+                        g.rgb_to_yuv422(outs[bi][0][f:f + 1], yb, ub, vb)
+                        enc.stdin.write(yb.tobytes() + ub.tobytes() + vb.tobytes())
+                    written[0] += 1
+            except OSError:                              # the encoder has gone: stop rather than hang
+                enc_failed.set()
             free[bi].release()
-        enc.stdin.close()
+        try:
+            enc.stdin.close()
+        except OSError:
+            enc_failed.set()
 
     threading.Thread(target=reader, daemon=True).start()
     wt = threading.Thread(target=writer, daemon=True)
@@ -260,6 +280,8 @@ def denoise(src, dst, info, a):
             i0 = 2 * TR - carry                  # buffer index of input frame start - carry
             first = start - carry
             free[ob].acquire()
+            if enc_failed.is_set():
+                break
             c3 = time.time()
             m = 2 * TR + n - i0
             keep = (done - first, end - first)
@@ -292,9 +314,13 @@ def denoise(src, dst, info, a):
         print(f"\r  {done}{of} frames, {fps:.1f} fps{eta}   ", end="", flush=True)
     to_write.put(None)
     wt.join()
-    dec.wait()
-    if enc.wait() != 0:
-        raise RuntimeError("ffmpeg encode failed")
+    if enc_failed.is_set():
+        dec.kill()
+    if enc.wait() != 0 or enc_failed.is_set():
+        dec.wait()
+        raise RuntimeError(f"ffmpeg encode failed after {written[0]} frames (exit code {enc.returncode})")
+    if dec.wait() != 0:
+        raise RuntimeError(f"ffmpeg decode failed (exit code {dec.returncode}); the output stops at frame {written[0]}")
     el = time.time() - t0
     print(f"\r  {written[0]} frames in {el:.0f} s ({written[0] / el:.1f} fps)              ")
     if a.timing:
@@ -305,15 +331,17 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("inputs", nargs="+", help="camera clips or folders of them")
     ap.add_argument("--out", help="folder for the results (default: next to each clip)")
-    ap.add_argument("--codec", choices=[*CODECS, "dnxhr", "raw"], default="prores-lt",
-                    help="editing codec: prores-lt (default, about 2.1 GB a minute of 4K), prores (3.0), prores-hq "
-                         "(3.9) or dnxhr (DNxHR HQX, 5.0); raw: uncompressed .yuv, for tests")
+    ap.add_argument("--codec", choices=["prores-fast", *CODECS, "dnxhr", "raw"], default=None,
+                    help="editing codec: prores-fast (ProRes 422 from ffmpeg's fast encoder, about 1.9 GB a minute "
+                         "of 4K; the default unless there's a hardware ProRes encoder), prores-lt (2.1; the default on "
+                         "a Mac), prores (3.0), prores-hq (3.9) or dnxhr (DNxHR HQX, 5.0); raw: uncompressed .yuv, for tests")
     ap.add_argument("--no-denoise", action="store_true", help="only convert to the editing codec")
     ap.add_argument("--start", type=float, default=0, help="start this many seconds in")
     ap.add_argument("--seconds", type=float, default=0, help="only this many seconds")
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--timing", action="store_true", help="print where the time went")
     a = ap.parse_args()
+    a.codec = a.codec or default_codec()
     clips = []
     for p in map(Path, a.inputs):
         if p.is_dir():

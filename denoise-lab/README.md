@@ -10,7 +10,10 @@ DaVinci Resolve. The picture stays in C-Log3 / Cinema Gamut, so set up your colo
 CST exactly as you would for the camera files; the camera's audio (as 24-bit PCM), frame rate and
 start timecode carry over.
 
-It writes 10-bit 4:2:2 ProRes 422 LT `.mov` files.
+It writes 10-bit 4:2:2 ProRes 422 `.mov` files: on Windows from ffmpeg's fast `prores_aw` encoder
+(`--codec prores-fast`, about 1.9 GB per minute of 4K, slightly better luma and slightly worse
+chroma fidelity than `prores_ks`'s LT, at four times its speed), on a Mac ProRes 422 LT from the
+hardware encoder.
 
 - **Windows:** free Resolve on Windows can't open the camera's 10-bit 4:2:2 HEVC, but it can open
   these, so this also replaces any separate "make it editable" transcode. `--no-denoise` does just
@@ -18,8 +21,8 @@ It writes 10-bit 4:2:2 ProRes 422 LT `.mov` files.
 - **macOS:** free Resolve opens the camera files itself, so the tool is only for denoising. ProRes
   is written on the Mac's hardware encoder where ffmpeg has `prores_videotoolbox`.
 
-Size per minute of 4K (the camera's own files are about 1.0 GB): ProRes 422 LT about 2.1 GB
-(default), ProRes 422 3.0 (`--codec prores`), ProRes 422 HQ 3.9 (`--codec prores-hq`), DNxHR HQX
+Size per minute of 4K (the camera's own files are about 1.0 GB): `prores-fast` about 1.9 GB
+(default on Windows), ProRes 422 LT about 2.1 GB (`--codec prores-lt`, default on a Mac), ProRes 422 3.0 (`--codec prores`), ProRes 422 HQ 3.9 (`--codec prores-hq`), DNxHR HQX
 5.0 (`--codec dnxhr`). ProRes spends fewer bits on a clean picture, so denoised clips come out
 15-27 % smaller than noisy ones would; even LT stays within 56.5 dB (luma) of the picture it encodes.
 
@@ -36,12 +39,13 @@ Use, from this folder:
 Pass several clips or a whole folder at once. On Windows you can also drag clips or a folder onto
 `denoise_clip.bat`. Results go next to each clip as `<name>_dn.mov` (`<name>_conv.mov` with
 `--no-denoise`); existing results are skipped unless you pass `--overwrite`. Other options:
-`--out FOLDER`, `--codec prores-lt|prores|prores-hq|dnxhr`, and `--start`/`--seconds` to try a
-short stretch first.
+`--out FOLDER`, `--codec prores-fast|prores-lt|prores|prores-hq|dnxhr`, and `--start`/`--seconds`
+to try a short stretch first.
 
-What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 13 frames a second with
-ProRes 422 LT (a minute of 23.976 fps footage in under 2 minutes; about 15 with DNxHR, which is
-cheaper to encode); 1080p several times faster. The camera's samples go to the GPU as they are and
+What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 16 frames a second (a
+minute of 23.976 fps footage in about 1.5 minutes; 13.6 with `--codec prores-lt`, whose encoder
+fills the CPU); 1080p several times faster. At 4K the GPU denoise is now the limit: about 90 % of
+the time is spent in GPU calls, with decoding and encoding running alongside on the CPU. The camera's samples go to the GPU as they are and
 come back as the editing codec's, so the CPU only decodes and encodes. The denoised picture
 matches what `gpu_blend_yuv` gives for the whole clip at once, frame for frame
 (`tests/test_denoise_clip.py`).
