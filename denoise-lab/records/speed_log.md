@@ -932,3 +932,19 @@ search took 363 -> 277 ms and the coarser levels 73 -> 30, identical output (re-
 can't beat the best, so nothing changes). Clip tool, 20 s of 4K: 27.0-27.1 fps, against 23.5 with
 `GIGDENOISE_SEEN=1`. `climb.py`: 1080p 0.0047 s/MP (103 fps), 4K 0.0055 (21.9 fps). Gemini's other
 half, whole-number sums inside nbr8/diag4, made no difference (363.3 against 363.0 ms).
+
+### Two more council items tried, not kept (2026-12-02, RTX 2070 SUPER)
+
+- **Light result finished inline** (Opus, Gemini): the reference loop blends the light result from
+  the strong sums once its 4 references are in, and drops the light sums (20 registers a thread).
+  Written inline this time (round 6 went through a helper). Averaging 199.8-199.9 ms against
+  182.3-182.9, and 1-code differences in 0.0004 % of samples (the compiler orders the arithmetic
+  differently), so the compiler doesn't turn the freed registers into speed here.
+- **DirectX 12 backend** (Opus, Fable): `WGPU_BACKEND=dx12` now picks it (lib.rs builds the instance
+  from that variable; Vulkan by default here). One 24-frame 4K call: 0.89 s against 0.755 on Vulkan
+  (same 5991 MB budget given by hand, since the free-memory query is Vulkan-only), and its compiler's
+  output differs (15 codes in 0.013 % of samples). Vulkan stays.
+- Search workgroup shapes re-checked after dropping the tried-vector list: 16x8 still best
+  (275-278 ms; 16x4 280, 16x16 281, 8x8 284, 32x4 286, 32x8 290).
+- For reference: a 24-frame 4K call is now 0.755 s of GPU time alone (32 fps); the tool reaches
+  27 fps, the rest being contention with ffmpeg's decoding and encoding on the CPU.

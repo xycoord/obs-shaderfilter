@@ -85,7 +85,10 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new() -> Result<Gpu, String> {
-        let instance = wgpu::Instance::default();
+        // WGPU_BACKEND=vulkan/dx12/metal/gl picks the backend (for measuring; wgpu's default otherwise).
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        if let Some(b) = wgpu::Backends::from_env() { desc.backends = b; }
+        let instance = wgpu::Instance::new(desc);
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
