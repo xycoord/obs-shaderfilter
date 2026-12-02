@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as d:
     src = d / "clip.mp4"
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
                     f"testsrc2=size={W}x{H}:rate=24000/1001,noise=alls=12:allf=t+u",
-                    "-frames:v", str(N), "-pix_fmt", "yuv422p10le", "-color_range", "pc",
+                    "-frames:v", str(N), "-pix_fmt", "yuv422p10le", "-color_range", "pc", "-timecode", "01:00:00:00",
                     "-c:v", "libx265", "-x265-params", "log-level=error", "-crf", "18", str(src)], check=True)
     subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), str(src), "--out", str(d), "--codec", "raw"], check=True)
     got = np.fromfile(d / "clip_dn.yuv", "<u2")
@@ -86,4 +86,27 @@ with tempfile.TemporaryDirectory() as d:
         means = [float(np.mean(b[:, s] - a[:, s])) for s in (slice(0, ny), slice(ny, ny + nc), slice(ny + nc, None))]
         print(f"{codec}: mean shift Y {means[0]:+.2f}, Cb {means[1]:+.2f}, Cr {means[2]:+.2f} codes")
         assert max(map(abs, means)) < 0.5, f"{codec} shifts the colour"
+
+    # 4. Selects (--edl): a file of the clip's full length in which the EDL's ranges are denoised
+    #    exactly as in a whole-clip run (each decoded with its TR frames of context) and the rest is
+    #    black. Two shots: source frames 10-19, and 40-45 named as a proxy of the clip would be.
+    edl = d_ / "cut.edl"
+    edl.write_text("TITLE: test\nFCM: NON-DROP FRAME\n\n"
+                   "001  AX       V     C        01:00:00:10 01:00:00:20 00:00:00:00 00:00:00:10\n"
+                   "* FROM CLIP NAME: clip.mp4\n\n"
+                   "002  AX       V     C        01:00:01:16 01:00:01:22 00:00:00:10 00:00:00:16\n"
+                   "* FROM CLIP NAME: clip_proxy.mov\n")
+    r = subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), str(src), "--edl", str(edl), "--handles", "0",
+                        "--out", str(d_ / "selects"), "--codec", "raw"], capture_output=True, text=True)
+    assert r.returncode == 0, f"--edl failed:\n{r.stdout[-2000:]}\n{r.stderr[-4000:]}"
+    sel = np.fromfile(d_ / "selects" / "clip.yuv", "<u2").reshape(-1, ny + 2 * nc)
+    whole = got.reshape(N, -1)
+    used = np.zeros(N, bool)
+    used[10:20] = used[40:46] = True
+    blk = np.concatenate([np.full(ny, 64), np.full(2 * nc, 512)]).astype(np.uint16)
+    bad_used = [f for f in range(N) if used[f] and not np.array_equal(sel[f], whole[f])]
+    bad_black = [f for f in range(N) if not used[f] and not np.array_equal(sel[f], blk)]
+    print(f"--edl: {len(sel)} frames (clip {N}); used frames that differ from a whole-clip run: {bad_used or 'none'}; "
+          f"others not black: {bad_black or 'none'}")
+    assert len(sel) == N and not bad_used and not bad_black, "--edl output is wrong"
     print("OK")

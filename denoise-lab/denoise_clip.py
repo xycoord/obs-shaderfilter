@@ -13,6 +13,10 @@ Usage (from denoise-lab/, with the venv's Python):
                            [--no-denoise] [--start SECONDS] [--seconds SECONDS] [--overwrite]
 Results go next to each clip (or into --out) as <name>_dn.mov (<name>_conv.mov with
 --no-denoise). Needs ffmpeg and ffprobe on PATH.
+
+Selects (see README.md, "Denoising only what the edit uses"): --proxy makes small editing proxies
+into proxies/; --edl CUT.edl denoises only the shots an edit uses (plus --handles seconds) into
+denoised/<name>.mov, full length with the rest black, ready to relink in Resolve.
 """
 import argparse
 import json
@@ -116,6 +120,103 @@ def convert_only(src, dst, info, a):
     subprocess.run(cmd, check=True)
 
 
+def make_proxy(src, dst, info, a):
+    """A small editing proxy: 1920 pixels wide (height to match), 10-bit 4:2:2 ProRes 422 Proxy
+    from ffmpeg's fast encoder, with the camera's audio and timecode, so an edit made with it
+    conforms to the camera clips (and to their denoised selects, see --edl)."""
+    rng = "" if info["range"] == "tv" else ":in_range=pc:out_range=tv"
+    cmd = (["ffmpeg", "-v", "error", "-stats", "-nostdin", "-y", "-i", str(src), "-map", "0:v:0"]
+           + (["-map", "0:a?"] if info["audio"] else [])
+           + ["-vf", f"scale=1920:-2:flags=bicubic{rng},format=yuv422p10le",
+              "-c:v", "prores_aw", "-profile:v", "0", "-color_range", "tv", "-colorspace", "bt709",
+              *tail_args(info, a), str(dst)])
+    subprocess.run(cmd, check=True)
+
+
+def clip_frames(src, info):
+    """Frames the clip decodes to: its video packets with a presentation time of 0 or later. The
+    container's own count can include frames an edit list hides (a stream-copied cut kept 11 of
+    them: 971 counted, 960 decoded), which decoding, and Resolve, skip. Reads packets only (0.2 s
+    for 40 s of 4K)."""
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts",
+                          "-of", "csv=p=0", str(src)], capture_output=True, text=True, check=True).stdout
+    return sum(1 for x in out.split() if x.strip().lstrip("-").isdigit() and not x.strip().startswith("-"))
+
+
+def tc_frames(tc, nominal):
+    """hh:mm:ss:ff (or ;ff) to a frame count at the nominal (whole) rate, non-drop-frame."""
+    hh, mm, ss, ff = (int(x) for x in tc.replace(";", ":").replace(".", ":").split(":"))
+    return ((hh * 60 + mm) * 60 + ss) * nominal + ff
+
+
+def read_edl(path):
+    """The video events of a CMX 3600 EDL as DaVinci Resolve exports one (File > Export > Timeline >
+    EDL): [(clip name, source in, source out)] with timecodes as strings, source out exclusive.
+    The clip comes from the event's "* FROM CLIP NAME:" line (else its reel name)."""
+    import re
+    events, cur = [], None
+    tc = r"\d\d[:;]\d\d[:;]\d\d[:;.]\d\d"
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(rf"^\s*(\d+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+\d+)?\s+({tc})\s+({tc})\s+({tc})\s+({tc})\s*$", line)
+        if m:
+            cur = None
+            if m.group(3).upper().startswith("V") or m.group(3).upper() == "B":
+                cur = [m.group(2), m.group(5), m.group(6)]
+                events.append(cur)
+            continue
+        m = re.match(r"^\s*\*\s*FROM CLIP NAME:\s*(.+?)\s*$", line, re.I)
+        if m and cur is not None:
+            cur[0] = m.group(1)
+    return [tuple(e) for e in events]
+
+
+def clip_stem(name):
+    """A clip's name as the EDL may give it, reduced to the camera file's stem: no folder, no
+    extension, no suffix this tool adds (_dn, _conv, _proxy)."""
+    stem = Path(name.replace("\\", "/")).stem
+    for suffix in ("_dn", "_conv", "_proxy"):
+        if stem.lower().endswith(suffix):
+            stem = stem[:-len(suffix)]
+    return stem.lower()
+
+
+def edl_ranges(events, clips, handles):
+    """For each camera clip the EDL uses: its frame ranges to denoise (the events' source ranges
+    plus `handles` seconds either side, merged, within the clip). Returns ({clip path: ranges},
+    [EDL clip names not found among `clips`])."""
+    by_stem = {clip_stem(c.name): c for c in clips}
+    wanted, missing = {}, []
+    for name, tin, tout in events:
+        c = by_stem.get(clip_stem(name))
+        if c is None:
+            if name not in missing:
+                missing.append(name)
+            continue
+        wanted.setdefault(c, []).append((tin, tout))
+    out = {}
+    for c, spans in wanted.items():
+        info = probe(c)
+        n, d = (int(x) for x in info["fps"].split("/"))
+        nominal = round(n / d)
+        if not info["timecode"]:
+            raise RuntimeError(f"{c.name} has no timecode, so the EDL's source times can't be placed in it")
+        t0 = tc_frames(info["timecode"], nominal)
+        total = clip_frames(c, info)
+        hf = round(handles * n / d)
+        rs = sorted((max(0, tc_frames(a, nominal) - t0 - hf), min(total, tc_frames(b, nominal) - t0 + hf)) for a, b in spans)
+        merged = []
+        for f0, f1 in rs:
+            if f1 <= f0:
+                continue
+            if merged and f0 <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], f1))
+            else:
+                merged.append((f0, f1))
+        if merged:
+            out[c] = merged
+    return out, missing
+
+
 FF_PRIO = (getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
            if sys.platform == "win32" and os.environ.get("GIGDENOISE_FF_PRIO", "1") != "0" else 0)
 
@@ -152,13 +253,19 @@ def read_into(f, arr):
     return True
 
 
-def denoise(src, dst, info, a):
+def denoise(src, dst, info, a, segments=None):
+    """Denoise src into dst. segments=None: the whole clip (or --start/--seconds). segments=[(f0, f1),
+    ...] (sorted, disjoint frame ranges): a file of the clip's full length, timecode and audio in
+    which only those frames are denoised and the rest are black, so it relinks in place of the
+    camera clip. Each range is decoded with up to TR frames either side for context, so its frames
+    come out exactly as a whole-clip run gives them."""
     import gigdenoise_gpu as g
     w, h = info["w"], info["h"]
     w2 = (w + 1) // 2
     ny, nc = w * h, w2 * h
     fsize = (ny + 2 * nc) * 2                      # one yuv422p10le frame: Y, then U, then V
-    ss, t = trim(a)
+    ss, t = trim(a) if segments is None else ([], [])
+    fn, fd = (int(x) for x in info["fps"].split("/"))
     # On a Mac the media engine decodes the camera's 10-bit 4:2:2 HEVC (bit-identical frames, about a
     # sixth of the CPU time), leaving the CPU and memory bandwidth to the GPU and the encoder; ffmpeg
     # falls back to software if it can't.
@@ -175,8 +282,6 @@ def denoise(src, dst, info, a):
     # (GIGDENOISE_DEC_THREADS / GIGDENOISE_ENC_THREADS cap ffmpeg's threads, for measuring)
     dthr = ["-threads", os.environ["GIGDENOISE_DEC_THREADS"]] if os.environ.get("GIGDENOISE_DEC_THREADS") else []
     ethr = ["-threads", os.environ["GIGDENOISE_ENC_THREADS"]] if os.environ.get("GIGDENOISE_ENC_THREADS") else []
-    dec, dec_out = decoder(["ffmpeg", "-v", "error", "-nostdin", *hw, *dthr, *ss, "-i", str(src), *t, "-map", "0:v:0", "-fps_mode", "passthrough",
-                            *raw_out, "-"])
     # The frames are BT.709 legal range, and the input must say both: the output is tagged BT.709, and
     # with the input's matrix unstated ffmpeg converted it from BT.601 to BT.709 before encoding,
     # shifting colours (skin towards magenta, luma down 3-5 codes; fixed 2026-12-02).
@@ -207,39 +312,6 @@ def denoise(src, dst, info, a):
     # k new ones, decoded straight into it. Two of them, so the reader fills one while the GPU works
     # on the other.
     ins = [new_buf(), new_buf()]
-    in_free = [threading.Semaphore(1), threading.Semaphore(1)]
-    filled = queue.Queue()
-
-    def reader():
-        bi, eof = 0, False
-        p = None if yuv else np.empty(fsize // 2, np.uint16)
-        read, prev_n = 0, None                           # frames read so far; in the previous chunk
-        while not eof:
-            in_free[bi].acquire()
-            # The previous chunk's last 2*TR frames (fewer at the clip's start) go in front of this
-            # one's: copied here, off the main thread (0.6 s per 20 s of 4K there), from a buffer
-            # the GPU only reads meanwhile.
-            if prev_n is not None:
-                c = min(2 * TR, read)
-                for dst_a, src_a in zip(ins[bi], ins[bi ^ 1]):
-                    dst_a[2 * TR - c:2 * TR] = src_a[2 * TR + prev_n - c:2 * TR + prev_n]
-            n = 0
-            while n < k:
-                j = 2 * TR + n
-                if yuv:                                  # the frame (or each plane) read straight into place
-                    if not all(read_into(dec_out, arr[j]) for arr in ins[bi]):
-                        eof = True
-                        break
-                else:
-                    if not read_into(dec_out, p):
-                        eof = True
-                        break
-                    g.yuv422_to_rgb(p[:ny].reshape(1, h, w), p[ny:ny + nc].reshape(1, h, w2), p[ny + nc:].reshape(1, h, w2),
-                                    ins[bi][0][j:j + 1], info["range"] == "pc")
-                n += 1
-            filled.put((bi, n, eof))
-            read, prev_n = read + n, n
-            bi ^= 1
 
     # Two output buffers, so the GPU fills one while the writer empties the other. On the 4:2:2
     # route they hold only the frames a chunk keeps (at most k + TR, on the last chunk), not its
@@ -256,12 +328,22 @@ def denoise(src, dst, info, a):
     written = [0]
     enc_failed = threading.Event()
     enc_error = [None]                           # what writing to the encoder raised
+    # A legal-range black frame, for the frames outside the ranges denoised.
+    black = (np.full((h, w), 64, np.uint16), np.full((h, w2), 512, np.uint16), np.full((h, w2), 512, np.uint16))
 
     def writer():
         yb, ub, vb = (np.empty((1, h, w), np.uint16), np.empty((1, h, w2), np.uint16), np.empty((1, h, w2), np.uint16))
         while (job := to_write.get()) is not None:
-            bi, a0, a1 = job
             try:
+                if job[0] == "black":            # ("black", frames)
+                    for _ in range(job[1]):
+                        if enc_failed.is_set():
+                            break
+                        for plane in black:
+                            enc.stdin.write(plane.data)
+                        written[0] += 1
+                    continue
+                _, bi, a0, a1 = job              # ("frames", output buffer, first, end)
                 for f in range(a0, a1):
                     if enc_failed.is_set():
                         break
@@ -275,92 +357,174 @@ def denoise(src, dst, info, a):
             except OSError as e:                         # the encoder has gone: stop rather than hang
                 enc_error[0] = enc_error[0] or repr(e)
                 enc_failed.set()
-            free[bi].release()
+            finally:
+                if job[0] == "frames":
+                    free[job[1]].release()
         try:
             enc.stdin.close()
         except OSError:
             enc_failed.set()
 
-    threading.Thread(target=reader, daemon=True).start()
     wt = threading.Thread(target=writer, daemon=True)
     wt.start()
 
-    # Chunk c's buffer holds input frames [start - carry, start + n): `carry` frames from before
-    # (2*TR, fewer at the clip's start) and n new ones. It outputs frames up to start + n - TR, the
-    # last that has its TR frames of context after it (or to the end of the clip on the last chunk),
-    # from where the previous chunk stopped. So every output frame sees the same TR frames either
-    # side as a single run over the whole clip would give it, and chunking doesn't change the result.
     # The calls stream: the carried frames stay on the GPU from the previous call (when a call fits
     # one piece), so only the n new ones are uploaded and transformed. GIGDENOISE_STREAM=0 turns it off.
     stream_on = os.environ.get("GIGDENOISE_STREAM", "1") != "0"
     stream_carry = lambda c: c if stream_on else None
-    start, done, carry, ob, prev = 0, 0, 0, 0, None
     t0 = time.time()
-    recent = [(t0, 0)]
-    total_frames = info["frames"] if info["frames"] and not (a.seconds or a.start) else None
     tm = {"wait for decode": 0.0, "carry context": 0.0, "wait for writer": 0.0, "GPU": 0.0}
-    while True:
-        c0 = time.time()
-        bi, n, eof = filled.get()
-        c1 = time.time()
-        if prev is not None:
-            pb, pn = prev
-            carry = min(2 * TR, start)           # (the reader has put them in front of this chunk)
-            in_free[pb].release()                # the reader may refill it now
-        c2 = time.time()
-        end = start + n if eof else max(start + n - TR, done)
-        if end > done:
-            i0 = 2 * TR - carry                  # buffer index of input frame start - carry
-            first = start - carry
-            free[ob].acquire()
-            if enc_failed.is_set():
-                break
-            c3 = time.time()
-            m = 2 * TR + n - i0
-            keep = (done - first, end - first)
-            if v210:
-                denoisers.gpu_blend_v210(ins[bi][0][i0:2 * TR + n], w, info["range"] == "pc", keep=keep,
-                                         out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]), carry=stream_carry(carry))
-            elif yuv:
-                yi, ui, vi = (arr[i0:2 * TR + n] for arr in ins[bi])
-                denoisers.gpu_blend_yuv(yi, ui, vi, info["range"] == "pc", keep=keep,
-                                        out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]), carry=stream_carry(carry))
-            else:
-                denoisers.gpu_blend(ins[bi][0][i0:2 * TR + n], clog3_io=True, keep=keep, out=outs[ob][0][:m])
-            c4 = time.time()
-            to_write.put((ob, done - first, end - first))
-            ob ^= 1
-            done = end
+    ob_ = [0]
+    if segments is None:
+        total_frames = info["frames"] if info["frames"] and not (a.seconds or a.start) else None
+    else:
+        total_frames = sum(f1 - f0 for f0, f1 in segments)
+    denoised = [0]
+    recent = [(t0, 0)]
+
+    def run_range(first=None, n_out=None, lead=0, tail=0):
+        """Decode and denoise one stretch, sending its output frames to the writer: with first=None
+        the whole clip (or --start/--seconds); else frames first..first+n_out of the clip, decoded
+        from first-lead to first+n_out+tail so they keep their TR frames of context."""
+        if first is None:
+            seek, count = [*ss], [*t]
         else:
-            c3 = c4 = time.time()
-        for key, d in zip(tm, (c1 - c0, c2 - c1, c3 - c2, c4 - c3)):
-            tm[key] += d
-        prev = (bi, n)
-        start += n
-        if eof:
-            break
-        # Speed over the last few chunks, not since the start: the first chunks also compile the
-        # shaders and allocate GPU memory, which would make the estimate far too slow.
-        recent.append((time.time(), done))
-        del recent[:-5]
-        (ta_, da), (tb_, db) = recent[0], recent[-1]
-        fps = (db - da) / (tb_ - ta_) if tb_ > ta_ else done / (time.time() - t0)
-        of = f"/{total_frames}" if total_frames else ""
-        eta = f", about {(total_frames - done) / fps / 60:.0f} min left" if total_frames and fps > 0 else ""
-        print(f"\r  {done}{of} frames, {fps:.1f} fps{eta}   ", end="", flush=True)
-    to_write.put(None)
-    wt.join()
-    if hasattr(g, "release_pool"):
-        g.release_pool()                         # the stream's frames and buffers on the GPU
-    if enc_failed.is_set():
-        dec.kill()
-    if enc.wait() != 0 or enc_failed.is_set():
+            # Half a frame before the first frame wanted, so rounding can't skip it; ffmpeg's input
+            # seek decodes from the keyframe before and drops what comes ahead of it.
+            f = first - lead
+            seek = ["-ss", f"{(f - 0.5) * fd / fn:.6f}"] if f > 0 else []
+            count = ["-frames:v", str(lead + n_out + tail)]
+        dec, dec_out = decoder(["ffmpeg", "-v", "error", "-nostdin", *hw, *dthr, *seek, "-i", str(src), *count,
+                                "-map", "0:v:0", "-fps_mode", "passthrough", *raw_out, "-"])
+        in_free = [threading.Semaphore(1), threading.Semaphore(1)]
+        filled = queue.Queue()
+
+        def reader():
+            bi, eof = 0, False
+            p = None if yuv else np.empty(fsize // 2, np.uint16)
+            read, prev_n = 0, None                       # frames read so far; in the previous chunk
+            while not eof:
+                in_free[bi].acquire()
+                # The previous chunk's last 2*TR frames (fewer at the stretch's start) go in front of
+                # this one's: copied here, off the main thread (0.6 s per 20 s of 4K there), from a
+                # buffer the GPU only reads meanwhile.
+                if prev_n is not None:
+                    c = min(2 * TR, read)
+                    for dst_a, src_a in zip(ins[bi], ins[bi ^ 1]):
+                        dst_a[2 * TR - c:2 * TR] = src_a[2 * TR + prev_n - c:2 * TR + prev_n]
+                n = 0
+                while n < k:
+                    j = 2 * TR + n
+                    if yuv:                              # the frame (or each plane) read straight into place
+                        if not all(read_into(dec_out, arr[j]) for arr in ins[bi]):
+                            eof = True
+                            break
+                    else:
+                        if not read_into(dec_out, p):
+                            eof = True
+                            break
+                        g.yuv422_to_rgb(p[:ny].reshape(1, h, w), p[ny:ny + nc].reshape(1, h, w2), p[ny + nc:].reshape(1, h, w2),
+                                        ins[bi][0][j:j + 1], info["range"] == "pc")
+                    n += 1
+                filled.put((bi, n, eof))
+                read, prev_n = read + n, n
+                bi ^= 1
+
+        threading.Thread(target=reader, daemon=True).start()
+        # Chunk c's buffer holds input frames [start - carry, start + n): `carry` frames from before
+        # (2*TR, fewer at the stretch's start) and n new ones. It outputs frames up to start + n - TR,
+        # the last that has its TR frames of context after it (or to the end on the last chunk), from
+        # where the previous chunk stopped. So every output frame sees the same TR frames either side
+        # as a single run over the whole clip would give it, and chunking doesn't change the result.
+        # A range outputs only frames lead..lead+n_out of what it decodes.
+        stop = None if n_out is None else lead + n_out
+        start, done, carry, prev = 0, lead, 0, None
+        while True:
+            c0 = time.time()
+            bi, n, eof = filled.get()
+            c1 = time.time()
+            if prev is not None:
+                pb, pn = prev
+                carry = min(2 * TR, start)       # (the reader has put them in front of this chunk)
+                in_free[pb].release()            # the reader may refill it now
+            c2 = time.time()
+            end = start + n if eof else max(start + n - TR, done)
+            if stop is not None:
+                end = min(end, stop)
+            if end > done:
+                ob = ob_[0]
+                i0 = 2 * TR - carry              # buffer index of input frame start - carry
+                first_in = start - carry
+                free[ob].acquire()
+                if enc_failed.is_set():
+                    break
+                c3 = time.time()
+                m = 2 * TR + n - i0
+                keep = (done - first_in, end - first_in)
+                if v210:
+                    denoisers.gpu_blend_v210(ins[bi][0][i0:2 * TR + n], w, info["range"] == "pc", keep=keep,
+                                             out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]), carry=stream_carry(carry))
+                elif yuv:
+                    yi, ui, vi = (arr[i0:2 * TR + n] for arr in ins[bi])
+                    denoisers.gpu_blend_yuv(yi, ui, vi, info["range"] == "pc", keep=keep,
+                                            out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]), carry=stream_carry(carry))
+                else:
+                    denoisers.gpu_blend(ins[bi][0][i0:2 * TR + n], clog3_io=True, keep=keep, out=outs[ob][0][:m])
+                c4 = time.time()
+                to_write.put(("frames", ob, done - first_in, end - first_in))
+                ob_[0] ^= 1
+                denoised[0] += end - done
+                done = end
+            else:
+                c3 = c4 = time.time()
+            for key, d in zip(tm, (c1 - c0, c2 - c1, c3 - c2, c4 - c3)):
+                tm[key] += d
+            prev = (bi, n)
+            start += n
+            if eof:
+                break
+            # Speed over the last few chunks, not since the start: the first chunks also compile the
+            # shaders and allocate GPU memory, which would make the estimate far too slow.
+            recent.append((time.time(), denoised[0]))
+            del recent[:-5]
+            (ta_, da), (tb_, db) = recent[0], recent[-1]
+            fps = (db - da) / (tb_ - ta_) if tb_ > ta_ else denoised[0] / (time.time() - t0)
+            of = f"/{total_frames}" if total_frames else ""
+            eta = f", about {(total_frames - denoised[0]) / fps / 60:.0f} min left" if total_frames and fps > 0 else ""
+            print(f"\r  {denoised[0]}{of} frames, {fps:.1f} fps{eta}   ", end="", flush=True)
+        if enc_failed.is_set():
+            dec.kill()
         dec.wait()
+        if dec.returncode != 0 and not enc_failed.is_set():
+            raise RuntimeError(f"ffmpeg decode failed (exit code {dec.returncode}); the output stops at frame {written[0]}")
+        if stop is not None and done < stop and not enc_failed.is_set():
+            raise RuntimeError(f"decoding ended early: frame {first - lead + done} of the clip (wanted {first + n_out})")
+
+    try:
+        if segments is None:
+            run_range()
+        else:
+            n_clip = clip_frames(src, info)
+            pos = 0
+            for f0, f1 in segments:
+                if f0 > pos:
+                    to_write.put(("black", f0 - pos))
+                run_range(f0, f1 - f0, min(TR, f0), min(TR, n_clip - f1))
+                pos = f1
+                if enc_failed.is_set():
+                    break
+            if n_clip > pos:
+                to_write.put(("black", n_clip - pos))
+    finally:
+        to_write.put(None)
+        wt.join()
+        if hasattr(g, "release_pool"):
+            g.release_pool()                     # the stream's frames and buffers on the GPU
+    if enc.wait() != 0 or enc_failed.is_set():
         raise RuntimeError(f"ffmpeg encode failed after {written[0]} frames (exit code {enc.returncode}; writing to it raised {enc_error[0]})")
-    if dec.wait() != 0:
-        raise RuntimeError(f"ffmpeg decode failed (exit code {dec.returncode}); the output stops at frame {written[0]}")
     el = time.time() - t0
-    print(f"\r  {written[0]} frames in {el:.0f} s ({written[0] / el:.1f} fps)              ")
+    extra = f" ({denoised[0]} denoised)" if segments is not None else ""
+    print(f"\r  {written[0]} frames{extra} in {el:.0f} s ({denoised[0] / el:.1f} fps)              ")
     if a.timing:
         print("  main thread: " + ", ".join(f"{k} {v:.1f} s" for k, v in tm.items()))
 
@@ -378,6 +542,13 @@ def main():
     ap.add_argument("--seconds", type=float, default=0, help="only this many seconds")
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--timing", action="store_true", help="print where the time went")
+    ap.add_argument("--proxy", action="store_true",
+                    help="only make small editing proxies (1920 wide, ProRes 422 Proxy, same name, timecode and "
+                         "audio) into --out (default: a proxies folder next to the clips)")
+    ap.add_argument("--edl", help="denoise only what this EDL uses (exported from Resolve: File > Export > Timeline > "
+                                  "EDL), each clip written full length with the rest black, under its own name, into "
+                                  "--out (default: a denoised folder next to the clips), ready to relink")
+    ap.add_argument("--handles", type=float, default=2.0, help="with --edl, seconds kept either side of each shot (2)")
     a = ap.parse_args()
     a.codec = a.codec or default_codec()
     clips = []
@@ -387,19 +558,44 @@ def main():
                             and not q.stem.endswith(("_dn", "_conv", ".part")) and not q.name.startswith("."))
         else:
             clips.append(p)
-    for src in clips:
+    ext = ".yuv" if a.codec == "raw" else ".mov"
+    if a.edl:
+        # Selects: only the ranges the edit uses (plus handles), into files named as the camera
+        # clips (so Resolve relinks them by name) that keep their full length and timecode.
+        events = read_edl(a.edl)
+        plan, missing = edl_ranges(events, clips, a.handles)
+        for name in missing:
+            print(f"EDL clip not found among the clips given: {name}")
+        used = sum(f1 - f0 for r in plan.values() for f0, f1 in r)
+        print(f"{len(events)} shots in the EDL use {len(plan)} clips; {used} frames to denoise "
+              f"(with {a.handles:g} s handles)", flush=True)
+        jobs = [(src, (Path(a.out) if a.out else src.parent / "denoised") / f"{src.stem}{ext}", ranges)
+                for src, ranges in plan.items()]
+    else:
+        suffix = "" if a.proxy else "_conv" if a.no_denoise else "_dn"
+        jobs = [(src, (Path(a.out) if a.out else src.parent / "proxies" if a.proxy else src.parent) / f"{src.stem}{suffix}{ext}", None)
+                for src in clips]
+    for src, dst, ranges in jobs:
         info = probe(src)
-        dst = (Path(a.out) if a.out else src.parent) / f"{src.stem}{'_conv' if a.no_denoise else '_dn'}{'.yuv' if a.codec == 'raw' else '.mov'}"
+        if dst.resolve() == src.resolve():
+            print(f"{src.name}: the result would replace the clip itself; choose another --out")
+            continue
         if dst.exists() and not a.overwrite:
             print(f"{src.name}: {dst.name} exists, skipped (--overwrite to redo)")
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
-        print(f"{src.name} ({info['w']}x{info['h']}, {info['fps']} fps) -> {dst}", flush=True)
+        what = f", {sum(f1 - f0 for f0, f1 in ranges)} frames in {len(ranges)} ranges" if ranges else ""
+        print(f"{src.name} ({info['w']}x{info['h']}, {info['fps']} fps{what}) -> {dst}", flush=True)
         # Written as <name>.part.mov and renamed when finished, so a run that is stopped or fails
         # part-way leaves no file that a later run would take for a finished one and skip.
         part = dst.with_name(f"{dst.stem}.part{dst.suffix}")
         try:
-            (convert_only if a.no_denoise else denoise)(src, part, info, a)
+            if a.proxy:
+                make_proxy(src, part, info, a)
+            elif a.no_denoise:
+                convert_only(src, part, info, a)
+            else:
+                denoise(src, part, info, a, segments=ranges)
             part.replace(dst)
         finally:
             part.unlink(missing_ok=True)

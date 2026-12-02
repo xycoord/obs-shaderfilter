@@ -963,3 +963,23 @@ half, whole-number sums inside nbr8/diag4, made no difference (363.3 against 363
 - **Ring sized to the call** rather than at least 36 frames: on the Mac the calls are 24 frames, and a
   36-frame ring would have held half as much again as the planner budgets. A clip's first call is
   shorter (nothing carried), so the second rebuilds the ring once.
+
+### Selects only: denoising just what the edit uses (2026-12-02)
+
+The council's biggest workflow saving. `denoise_clip.py --edl CUT.edl` reads a CMX 3600 EDL as
+Resolve exports it (clip from "* FROM CLIP NAME:", source timecode in/out), turns each shot into
+frames of its camera clip (from the clip's start timecode), adds `--handles` seconds (2) either side,
+merges, and writes `denoised/<name>.mov` per clip used: the clip's full length, timecode and audio,
+the ranges denoised and the rest black (legal black, 64/512/512). Each range is decoded on its own
+from TR frames before to TR frames after (seeking to half a frame before, then `-frames:v`), so its
+frames keep their context and come out exactly as a whole-clip run gives them. `--proxy` makes
+1920-wide ProRes 422 Proxy copies with the camera's timecode and audio to edit with on Windows.
+
+- `tests/test_denoise_clip.py` part 4: an EDL with two shots on the synthetic clip; the result is 72
+  frames, shot frames identical to the whole-clip run, the rest black.
+- Real 4K (40 s of the Gerry Farrow gig, 960 frames, two shots of 60 and 40 frames): shot frames
+  identical to a full run (decoded frame checksums), the rest black; 201 MB and 15 s against 1239 MB
+  and 34 s. Proxy of the same 40 s: 13 s, 121 MB.
+- The clip's length is counted as its video packets with presentation time >= 0: the container's
+  frame count included 11 frames an edit list hides in this stream-copied cut (971 against 960).
+- Not yet tried inside Resolve (relinking the proxies to the denoised files).
