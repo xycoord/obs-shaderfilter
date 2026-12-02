@@ -262,6 +262,8 @@ impl Gpu {
                     .replace("const NSEEN: u32 = 16u;", if metal { "const NSEEN: u32 = 0u;" } else { "const NSEEN: u32 = 16u;" })
                     .replace("var<private> seen: array<vec2<i32>, 16>;", if metal { "var<private> seen: array<vec2<i32>, 1>;" } else { "var<private> seen: array<vec2<i32>, 16>;" })
                     .replace("const NBR8: bool = true;", if metal && !search_int { "const NBR8: bool = false;" } else { "const NBR8: bool = true;" })
+                    // The 16x16 polish's one-pass diagonals were 4 % slower on an M1 Pro (see search.wgsl)
+                    .replace("const DIAG16: bool = true;", if info.backend == wgpu::Backend::Metal { "const DIAG16: bool = false;" } else { "const DIAG16: bool = true;" })
                     .replace("const SAD_INT: bool = false;", &format!("const SAD_INT: bool = {search_int};"))
                     .replace("const VEC_REF: bool = false;", &format!("const VEC_REF: bool = {search_int};"))
                     .replace("fn lanes(d: u32) -> u32 { return (d & 0x00FF00FFu) + ((d >> 8u) & 0x00FF00FFu); }",

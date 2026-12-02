@@ -393,8 +393,11 @@ fn diag4_8(cur: u32, rf: u32, ox: i32, oy: i32, c: vec2<i32>) -> vec4<f32> {
 // With NBR8, the polish scores its 4 diagonals in one diag4 pass instead (full-resolution search
 // 436 -> 412 ms on a real 4K chunk on an RTX 2070 SUPER), and with SAD_INT the coarser levels' 8x8
 // blocks get the same two passes (nbr4_8, diag4_8: coarser levels 111 -> 79 ms). Same output: the
-// sums equal sad()'s.
+// sums equal sad()'s. DIAG16 = false keeps the 16x16 blocks' polish on sad() (Metal: the diag4 pass
+// made the full-resolution search 4 % slower on an M1 Pro, 84.6 -> 88.2 ms on scene C at 1080p;
+// the 8x8 passes stay, coarser levels 13.2 -> 11.2 ms).
 const NBR8: bool = true;
+const DIAG16: bool = true;
 const NBR_DIAG: bool = false;
 const NSEEN: u32 = 16u;
 var<private> seen: array<vec2<i32>, 16>;
@@ -471,7 +474,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
     }
     let centre = best;
     if (!NBR_DIAG) {
-        nb_ok = NBR8 && nbr_fast(ox, oy, centre);
+        nb_ok = NBR8 && DIAG16 && nbr_fast(ox, oy, centre);
         if (nb_ok) { nb.b = diag4(cur, rf, ox, oy, centre); }
         else if (NBR8 && nbr_fast8(ox, oy, centre)) { nb.b = diag4_8(cur, rf, ox, oy, centre); nb_ok = true; }
     } else if (!(nb_ok && all(nb_c == centre))) {
