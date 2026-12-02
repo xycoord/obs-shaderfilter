@@ -209,6 +209,12 @@ after the M1 Pro's" on). What touches Metal, and what to check there:
   a 24-frame 4K call fits in one piece, so the frame ring applies, and the 4K clip tool went from
   about 10 to about 13 fps (at most 1 code different from f32 in under 0.5 % of samples). New
   `climb.py` baseline there: `half`. See the speed log's 2026-12-02 M1 Pro sections.
+- **Launchers (PC, 2026-12-02, evening):** the Mac now has one too. `denoise_clip.command` (double-click,
+  drag clips, a folder, and optionally an EDL into its window, press Return), alongside
+  `denoise_clip.bat` and a new `make_proxies.bat` on Windows. An EDL given among the inputs now
+  counts as `--edl`, so selects work by drag and drop. **On the Mac:** pull (no rebuild needed),
+  then double-click `denoise_clip.command` once to check it opens and finds ffmpeg; if macOS says
+  it can't be opened, right-click > Open once, or `chmod +x denoise_clip.command`.
 
 ## Latest from the RTX 2070 SUPER session (2026-12-01): read this first on the Mac
 

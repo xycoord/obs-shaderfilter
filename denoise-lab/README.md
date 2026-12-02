@@ -36,8 +36,9 @@ Use, from this folder:
     .venv\Scripts\python denoise_clip.py "E:\path\to\clip.MP4"            (Windows)
     .venv/bin/python denoise_clip.py /path/to/clip.MP4                     (macOS)
 
-Pass several clips or a whole folder at once. On Windows you can also drag clips or a folder onto
-`denoise_clip.bat`. Results go next to each clip as `<name>_dn.mov` (`<name>_conv.mov` with
+Pass several clips or a whole folder at once. Without typing: on Windows drag clips or a folder
+onto `denoise_clip.bat`; on a Mac double-click `denoise_clip.command`, drag them into the Terminal
+window it opens and press Return. Results go next to each clip as `<name>_dn.mov` (`<name>_conv.mov` with
 `--no-denoise`); existing results are skipped unless you pass `--overwrite`. Other options:
 `--out FOLDER`, `--codec prores-fast|prores-lt|prores|prores-hq|dnxhr`, and `--start`/`--seconds`
 to try a short stretch first.
@@ -71,13 +72,15 @@ A gig's footage is mostly unused, so you can edit first and denoise only the sho
    Resolve can't open them, make small proxies first:
    `denoise_clip.py "E:\gig" --proxy` writes `E:\gig\proxies\<name>.mov` for each clip: 1920 wide,
    ProRes 422 Proxy, with the camera's timecode and audio (about 0.18 GB a minute, about 3x real
-   time on the PC).
+   time on the PC). Or drag the gig folder onto `make_proxies.bat`.
 2. **Edit** in Resolve, then export the timeline as an EDL (File > Export > Timeline, format EDL).
 3. **Denoise the selects:** `denoise_clip.py "E:\gig" --edl cut.edl` writes `E:\gig\denoised\<name>.mov`
    for each clip the edit uses. Each keeps the camera clip's full length, timecode and audio, so it
    lines up exactly; the shots plus 2 seconds of handles either side (`--handles`) are denoised, and
    everything else is black, which costs next to no time or disk. Each denoised frame is exactly
-   what denoising the whole clip gives it. Clips the edit doesn't use are skipped.
+   what denoising the whole clip gives it. Clips the edit doesn't use are skipped. An EDL given
+   among the clips counts as `--edl`, so you can also drag the gig folder and the EDL together onto
+   `denoise_clip.bat` (Windows) or into `denoise_clip.command`'s window (Mac).
 4. **Relink** the clips in Resolve to the `denoised` folder (in the media pool, select them, then
    right-click > Relink Selected Clips). The denoised files have the proxies' names, so Resolve can
    match them by name. If you extend a shot past its handles you'll see black: run step 3 again with

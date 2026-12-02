@@ -569,6 +569,16 @@ def main():
                                   "--out (default: a denoised folder next to the clips), ready to relink")
     ap.add_argument("--handles", type=float, default=2.0, help="with --edl, seconds kept either side of each shot (2)")
     a = ap.parse_args()
+    # An EDL among the inputs means --edl, so dragging a gig folder and an EDL onto the launcher
+    # (denoise_clip.bat, denoise_clip.command) denoises just the edit's selects.
+    edls = [p for p in a.inputs if p.lower().endswith(".edl")]
+    if edls:
+        if len(edls) > 1 or a.edl:
+            ap.error("give one EDL")
+        a.edl = edls[0]
+        a.inputs = [p for p in a.inputs if p != a.edl]
+        if not a.inputs:
+            ap.error("give the camera clips (or their folder) along with the EDL")
     a.codec = a.codec or default_codec()
     clips = []
     for p in map(Path, a.inputs):

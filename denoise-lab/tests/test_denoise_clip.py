@@ -100,13 +100,14 @@ with tempfile.TemporaryDirectory() as d:
     # 4. Selects (--edl): a file of the clip's full length in which the EDL's ranges are denoised
     #    exactly as in a whole-clip run (each decoded with its TR frames of context) and the rest is
     #    black. Two shots: source frames 10-19, and 40-45 named as a proxy of the clip would be.
+    #    The EDL is given among the inputs, as dragging it onto a launcher does (same as --edl).
     edl = d_ / "cut.edl"
     edl.write_text("TITLE: test\nFCM: NON-DROP FRAME\n\n"
                    "001  AX       V     C        01:00:00:10 01:00:00:20 00:00:00:00 00:00:00:10\n"
                    "* FROM CLIP NAME: clip.mp4\n\n"
                    "002  AX       V     C        01:00:01:16 01:00:01:22 00:00:00:10 00:00:00:16\n"
                    "* FROM CLIP NAME: clip_proxy.mov\n")
-    r = subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), str(src), "--edl", str(edl), "--handles", "0",
+    r = subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), str(edl), str(src), "--handles", "0",
                         "--out", str(d_ / "selects"), "--codec", "raw"], capture_output=True, text=True)
     assert r.returncode == 0, f"--edl failed:\n{r.stdout[-2000:]}\n{r.stderr[-4000:]}"
     sel = np.fromfile(d_ / "selects" / "clip.yuv", "<u2").reshape(-1, ny + 2 * nc)
