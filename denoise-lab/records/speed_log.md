@@ -825,3 +825,15 @@ words), `run()` uploads only the groups covering each piece, and `denoise_tiles_
 - Only the input is packed. The output (planes, 4 bytes a pixel back over the bus and into the
   encoder's pipe) could be packed the same way, but a piece's kept columns start on multiples of 4,
   not 6, so pieces would share v210 groups at their joins.
+
+### Output packed as v210 too: tried, not kept (2026-12-02, RTX 2070 SUPER)
+
+`final_yuv.wgsl` wrote v210 (one thread a group of 6 pixels, 7 colour conversions against 6 per 4
+pixels), each piece only the groups covering its kept columns, with the host merging a group two
+pieces share (only that piece's samples, by masks); the tool fed the encoder `-f v210`. Output
+identical to the planar output, also with 1080p forced into tiles joined inside v210 groups (320,
+640, 960...), and `tests/test_denoise_clip.py` passed. One real 4K call: 935 ms against 953. In the
+tool on 20 s of 4K, alternating with input-only v210: 21.2-21.4 fps against 21.4-21.5, GPU calls
+20.8-20.9 s either way (the encoder's v210 decoding costs CPU and the smaller read-back was within
+noise; a Node.js install was running in the background, so all five runs were a little slower than
+earlier). Reverted: no gain, and a second output mode to maintain.
