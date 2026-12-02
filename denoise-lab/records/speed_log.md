@@ -690,3 +690,30 @@ since it was written (2026-12-01) has it; `--no-denoise` files don't. The input 
 and `tests/test_denoise_clip.py` checks each editing codec's decoded mean against the raw output
 (within 0.1 code now; the old tool fails it). The earlier ProRes PSNR figures (56.5 dB for LT)
 include this shift, so the true figures are higher (58.8 dB for LT on 5 s of this gig).
+
+### Where the rest of a 4K call goes, and why overlapping uploads isn't worth it here (2026-12-02, RTX 2070 SUPER)
+
+One real 36-frame 4K chunk (24 kept, two column tiles) denoised repeatedly with nothing else
+running: 1.134 s a call (47 ms per output frame, 21 fps), every tile uploading in 62 ms and copying
+back in 44 ms (only an output buffer's first use is slower, 115-121 ms, from first-touch page faults).
+`GIGDENOISE_PROFILE` puts the GPU stages at 1.03 s a call: full-resolution search 42 %, averaging
+31 %, final and forward 5 % each, blurs 4 %. So the GPU is idle only about 0.1 s a call, and that
+is about what the frames' trips over PCIe cost (about 1.3 GB up and 0.8 GB back a call), which run
+on the same queue as the compute in wgpu. Writing the next tile's frames while this one computes
+would hide the CPU's copying but not those transfers: about 3 % at best, so it wasn't built.
+
+In the tool the same calls take about 1.26 s (25.2 s of GPU calls for 480 frames): the decoder
+refills the next chunk in a burst as each call starts (24 frames in 0.4 s) and the call's first tile
+then uploads in 100-270 ms. Tried and not kept:
+- persistent staging buffers for uploads and read-backs, instead of wgpu's per-call staging and a
+  new read-back buffer per batch: first-tile times unchanged (the memory wasn't the cause);
+- pacing the reader and writer over each call at 0.6-0.75 of the last call's time per frame: tiles
+  evened out (1145-1220 ms a pair against 1255-1310) but the whole run didn't get faster (17.1-17.5
+  fps against 17.5-17.7 without), the contention just moved;
+- 12 or 8 new frames a call (8 fits one tile): 16.4-16.8 and 15.9 fps against 17.7-17.8 for 24.
+
+Now 17.5-17.8 fps at 4K in the tool on this PC (ProRes from `prores_aw`). What's left is mostly GPU
+compute (search and averaging), the 10 % of it the two tiles' overlap does twice, and contention
+with ffmpeg on the CPU. Ideas not yet tried: frames packed three 10-bit samples a word (v210-style)
+over PCIe and the pipes, a third less traffic (an estimated 3-5 %); a resident ring of raw frames
+on the GPU so context frames aren't re-sent (about a third of the upload).
