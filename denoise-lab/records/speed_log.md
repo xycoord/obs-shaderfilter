@@ -770,3 +770,7 @@ ProRes encoder, Nvidia search hill climb). Output identical to before the merge 
 - The colour fix: 2 s of `V_0010C009` from last night's `Denoise clips.command` run (before the fix)
   against the fixed tool: Y -0.99 codes on average (largest 19), Cb +0.63 (13), Cr -0.04 (8). Files
   made before the fix keep that shift and should be redone.
+- `denoise_clip.py` now writes each result as `<name>_dn.part.mov` and renames it when the clip has
+  finished (removing it on Ctrl-C or an error), so a stopped run never leaves a file that a later run
+  skips as done. Tested with SIGINT (temporary file removed) and SIGHUP, as when the Terminal window
+  is closed (temporary file left, replaced by the next run).

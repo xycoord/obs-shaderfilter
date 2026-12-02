@@ -353,7 +353,8 @@ def main():
     clips = []
     for p in map(Path, a.inputs):
         if p.is_dir():
-            clips += sorted(q for q in p.iterdir() if q.suffix.lower() in (".mp4", ".mov") and not q.stem.endswith(("_dn", "_conv")))
+            clips += sorted(q for q in p.iterdir() if q.suffix.lower() in (".mp4", ".mov")
+                            and not q.stem.endswith(("_dn", "_conv", ".part")) and not q.name.startswith("."))
         else:
             clips.append(p)
     for src in clips:
@@ -364,7 +365,14 @@ def main():
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         print(f"{src.name} ({info['w']}x{info['h']}, {info['fps']} fps) -> {dst}", flush=True)
-        (convert_only if a.no_denoise else denoise)(src, dst, info, a)
+        # Written as <name>.part.mov and renamed when finished, so a run that is stopped or fails
+        # part-way leaves no file that a later run would take for a finished one and skip.
+        part = dst.with_name(f"{dst.stem}.part{dst.suffix}")
+        try:
+            (convert_only if a.no_denoise else denoise)(src, part, info, a)
+            part.replace(dst)
+        finally:
+            part.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
