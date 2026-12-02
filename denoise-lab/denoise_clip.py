@@ -105,6 +105,38 @@ def convert_only(src, dst, info, a):
     subprocess.run(cmd, check=True)
 
 
+def decoder(cmd):
+    """Start ffmpeg writing raw frames to a pipe; returns (process, unbuffered binary reader).
+
+    Python's Windows pipes are created with the system's default buffer, and 4K frames squeezed
+    through it came in at about 23 fps (40 unbuffered) against ffmpeg's own 60-70; a 1 MB pipe
+    reads at about 61. Unbuffered reads fill the frame buffers directly (`read_into`)."""
+    if sys.platform == "win32":
+        import _winapi
+        import msvcrt
+        r, w = _winapi.CreatePipe(None, 1 << 20)
+        rfd, wfd = msvcrt.open_osfhandle(r, os.O_RDONLY), msvcrt.open_osfhandle(w, 0)
+        try:
+            proc = subprocess.Popen(cmd, stdout=wfd)
+        finally:
+            os.close(wfd)
+        return proc, os.fdopen(rfd, "rb", buffering=0)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0)
+    return proc, proc.stdout
+
+
+def read_into(f, arr):
+    """Fill a contiguous array from an unbuffered stream; False at the end of the stream."""
+    mv = memoryview(arr).cast("B")
+    got = 0
+    while got < len(mv):
+        n = f.readinto(mv[got:])
+        if not n:
+            return False
+        got += n
+    return True
+
+
 def denoise(src, dst, info, a):
     import gigdenoise_gpu as g
     w, h = info["w"], info["h"]
@@ -116,8 +148,8 @@ def denoise(src, dst, info, a):
     # sixth of the CPU time), leaving the CPU and memory bandwidth to the GPU and the encoder; ffmpeg
     # falls back to software if it can't.
     hw = ["-hwaccel", "videotoolbox"] if sys.platform == "darwin" else []
-    dec = subprocess.Popen(["ffmpeg", "-v", "error", *hw, *ss, "-i", str(src), *t, "-map", "0:v:0", "-fps_mode", "passthrough",
-                            "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-"], stdout=subprocess.PIPE, bufsize=fsize)
+    dec, dec_out = decoder(["ffmpeg", "-v", "error", *hw, *ss, "-i", str(src), *t, "-map", "0:v:0", "-fps_mode", "passthrough",
+                            "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-"])
     enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-color_range", "tv",
                             "-s", f"{w}x{h}", "-r", info["fps"], "-i", "-", *ss, "-i", str(src), *t, "-map", "0:v"]
                            + (["-map", "1:a?"] if info["audio"] and a.codec != "raw" else [])
@@ -149,21 +181,20 @@ def denoise(src, dst, info, a):
 
     def reader():
         bi, eof = 0, False
+        p = None if yuv else np.empty(fsize // 2, np.uint16)
         while not eof:
             in_free[bi].acquire()
             n = 0
             while n < k:
-                buf = dec.stdout.read(fsize)
-                if len(buf) < fsize:
-                    eof = True
-                    break
-                p = np.frombuffer(buf, "<u2")
                 j = 2 * TR + n
-                if yuv:
-                    ins[bi][0][j] = p[:ny].reshape(h, w)
-                    ins[bi][1][j] = p[ny:ny + nc].reshape(h, w2)
-                    ins[bi][2][j] = p[ny + nc:].reshape(h, w2)
+                if yuv:                                  # each plane read straight into its buffer
+                    if not all(read_into(dec_out, arr[j]) for arr in ins[bi]):
+                        eof = True
+                        break
                 else:
+                    if not read_into(dec_out, p):
+                        eof = True
+                        break
                     g.yuv422_to_rgb(p[:ny].reshape(1, h, w), p[ny:ny + nc].reshape(1, h, w2), p[ny + nc:].reshape(1, h, w2),
                                     ins[bi][0][j:j + 1], info["range"] == "pc")
                 n += 1
