@@ -983,3 +983,30 @@ frames keep their context and come out exactly as a whole-clip run gives them. `
 - The clip's length is counted as its video packets with presentation time >= 0: the container's
   frame count included 11 frames an edit list hides in this stream-copied cut (971 against 960).
 - Not yet tried inside Resolve (relinking the proxies to the denoised files).
+
+### Real-footage guard, and stopping the search at the noise floor (2026-12-02)
+
+`gpu_climb/real_guard.py` (new): the static real gain on the 10 Ann Lui items, and the change in the
+middle frame of the three 4K motion windows against a saved baseline (whole, moving and still areas,
+most-changed 5 % of blocks), with crops of the most-changed places. Baseline today: +6.714 dB static
+gain, the same as on 2026-12-01 before all of this week's speed work (which kept output identical).
+
+**Stop at the noise floor** (Fable): a full-resolution block whose zero vector already scores at or
+below ZSTOP keeps it and skips the predictors, descent and polish (two frames of a still area differ
+by about 1.13 units a pixel). Variant `ZSTOP` in search.wgsl, not merged.
+
+| ZSTOP | full-res search | static real gain | synthetic A / B / C (overall, worst 5 %) |
+|---|---|---|---|
+| off | 276 ms | +6.714 | |
+| 1.15 | 259 | +0.400 dB (worst item -0.04) | A -0.067 / -0.051 (fails 0.05), B, C 0 |
+| 1.25 | 249 | +0.378 (worst -0.12) | A -0.083 / -0.072 |
+| 1.4 | 231 | +0.319 (worst -0.13) | A -0.123 / -0.129 |
+| 1.25, only where the coarse vector is 0 | 275 | +0.039 | A -0.014 (passes) |
+
+On real gig footage, holding still areas at the zero vector averages them better than the noise-fitted
+vectors the descent finds (+0.4 dB, one item +1.7); the most-changed places are dark flat areas
+where only the fine residual noise differs, no structure. But the synthetic slow pan (scene A) loses
+a little: slow motion in flat areas scores under the threshold and is pinned at zero. The speed gain
+is small (2-6 % of a call), so this is a quality choice (favour the zero vector for locked-off
+cameras) rather than a speed-up; left off, for the user to decide. Requiring the coarse level's
+vector to be zero too keeps scene A but loses both the speed and the gain.
