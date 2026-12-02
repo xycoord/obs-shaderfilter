@@ -782,3 +782,26 @@ before → after: 4K benchmark 124 → 90 ms, scene A 30.3 → 21.4, B 25.0 → 
 
 Lesson: on this card the averaging was limited by how many threads fit (registers), not by memory
 once the arrays were gone; round 5 freed 8 registers a thread and gained 15 %.
+
+### Frames packed as v210 (2026-12-02, RTX 2070 SUPER)
+
+The clip tool now asks ffmpeg for v210 (6 pixels of 10-bit 4:2:2 in four 32-bit words, rows padded
+to 48 pixels) instead of yuv422p10le planes: 22.1 MB a 4K frame instead of 33.2. `forward_yuv.wgsl`
+unpacks it (P.pad2 bit 8; in_off is the piece's first pixel within its groups, in_sy the row
+words), `run()` uploads only the groups covering each piece, and `denoise_tiles_v210` /
+`gpu_blend_v210` take the frames; `denoise_tiles_yuv` and `denoise_tiles_v210` share one body
+(`tiles_yuv`). Pixel positions and chroma pairs stay piece-relative, so the output is the planes'.
+
+- ffmpeg into Python through the 1 MB pipe, 240 4K frames: v210 66.3-67.2 fps, planes 58.4.
+- One real 36-frame 4K call (24 kept): 912 ms against 956 with planes; output identical.
+- Clip tool, 20 s of 4K, alternating: 21.9-22.2 fps against 20.4 (`GIGDENOISE_V210=0`); the
+  GPU calls take 20.1-20.3 s against 21.6-21.7. Output identical (same checksum).
+- ffmpeg's v210 encoder keeps samples within 4..1019 (codes 0-3 and 1020-1023 are reserved in
+  SDI). The R50 V's C-Log3 never goes there (a real 4K chunk: Y 103-958, chroma 415-650; v210 and
+  planes identical sample for sample), but the test clip's saturated synthetic colours do (about
+  650,000 chroma samples per 8 frames, changed by up to 4 codes). `tests/test_denoise_clip.py`
+  now checks the v210 run against a whole-clip run on planes clipped to 4..1019, and the planar
+  run (`GIGDENOISE_V210=0`) against the unclipped planes; both identical.
+- Only the input is packed. The output (planes, 4 bytes a pixel back over the bus and into the
+  encoder's pipe) could be packed the same way, but a piece's kept columns start on multiples of 4,
+  not 6, so pieces would share v210 groups at their joins.

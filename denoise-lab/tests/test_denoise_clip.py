@@ -39,13 +39,24 @@ with tempfile.TemporaryDirectory() as d:
     pack = lambda y, u, v: np.concatenate([y.reshape(N, -1), u.reshape(N, -1), v.reshape(N, -1)], 1).ravel()
 
     # 1. The tool (camera samples through the GPU, in chunks) against one gpu_blend_yuv run over the
-    #    whole clip: must be identical.
-    want = pack(*denoisers.gpu_blend_yuv(Y, U, V, True))
-    assert got.size == want.size, f"frame count: got {got.size / (ny + 2 * nc)}, want {N}"
-    diff = np.abs(got.astype(np.int32) - want.astype(np.int32)).reshape(N, -1).max(1)
-    bad = np.nonzero(diff)[0]
-    print(f"{N} frames; frames that differ from a whole-clip run: {list(bad) if len(bad) else 'none'}; largest difference {diff.max()} codes")
-    assert not len(bad), "the chunked output differs from a single run over the whole clip"
+    #    whole clip: must be identical. The tool reads ffmpeg's v210, which keeps samples within
+    #    4..1019 (this clip's saturated synthetic colours go outside; camera C-Log3 doesn't), so its
+    #    reference is the planes clipped the same way; with GIGDENOISE_V210=0 it reads the planes.
+    def check(label, got, Y, U, V):
+        want = pack(*denoisers.gpu_blend_yuv(Y, U, V, True))
+        assert got.size == want.size, f"{label}: frame count: got {got.size / (ny + 2 * nc)}, want {N}"
+        diff = np.abs(got.astype(np.int32) - want.astype(np.int32)).reshape(N, -1).max(1)
+        bad = np.nonzero(diff)[0]
+        print(f"{label}: {N} frames; frames that differ from a whole-clip run: {list(bad) if len(bad) else 'none'}; largest difference {diff.max()} codes")
+        assert not len(bad), f"{label}: the chunked output differs from a single run over the whole clip"
+    cl = lambda a: np.clip(a, 4, 1019)
+    check("v210 input", got, cl(Y), cl(U), cl(V))
+    import os
+    r = subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), str(src), "--out", str(d / "planes"), "--codec", "raw"],
+                       env={**os.environ, "GIGDENOISE_V210": "0"}, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-4000:]
+    got_planes = np.fromfile(d / "planes" / "clip_dn.yuv", "<u2")
+    check("planar input", got_planes, Y, U, V)
 
     # 2. The GPU's Y'CbCr conversions against the CPU ones (float RGB through gpu_blend), with the
     #    averaging switched off (thresholds near 0): the same maths, so they must agree. With it on,
@@ -56,7 +67,7 @@ with tempfile.TemporaryDirectory() as d:
     g.yuv422_to_rgb(Y, U, V, rgb, True)
     for label, kw in (("as used", {}), ("averaging off", dict(thsad=1e-4, thsadc=1e-4))):
         g.rgb_to_yuv422(denoisers.gpu_blend(rgb, clog3_io=True, **kw), y, u, v)
-        ref = got if not kw else pack(*denoisers.gpu_blend_yuv(Y, U, V, True, **kw))
+        ref = got_planes if not kw else pack(*denoisers.gpu_blend_yuv(Y, U, V, True, **kw))
         d = np.abs(ref.astype(np.int32) - pack(y, u, v).astype(np.int32))
         print(f"GPU vs CPU Y'CbCr conversions, {label}: largest difference {d.max()} codes, {np.mean(d > 0) * 100:.3f} % of samples differ")
     assert d.max() <= 1, "the GPU's Y'CbCr conversions differ from the CPU's"

@@ -477,6 +477,21 @@ impl Gpu {
         Some((buf, ((ptr as usize - start) / 4) as u32))
     }
 
+    /// Copy groups g0..g1 of every row of v210 frame `f` (src [T][H][row words]) into `buf`, rows
+    /// of 4 * (g1 - g0) words one after another, as forward_yuv.wgsl reads them with pad2 bit 8.
+    fn write_v210_frame(&self, buf: &wgpu::Buffer, src: &ArrayView3<u32>, f: usize, g0: usize, g1: usize) {
+        let (_, h, _) = src.dim();
+        let rw = 4 * (g1 - g0);
+        let mut map = self.queue.write_buffer_with(buf, 0, std::num::NonZeroU64::new((4 * rw * h) as u64).unwrap())
+            .expect("write_buffer_with");
+        for r in 0..h {
+            let row = src.slice(s![f, r, 4 * g0..4 * g1]);
+            let tmp: Vec<u32>;
+            let sl = match row.as_slice() { Some(sl) => sl, None => { tmp = row.iter().cloned().collect(); &tmp[..] } };
+            map.slice(4 * rw * r..4 * rw * (r + 1)).copy_from_slice(bytemuck::cast_slice(sl));
+        }
+    }
+
     /// Copy frame `f` of 10-bit 4:2:2 planes (y [T][H][W], u and v [T][H][W/2], u16, rows contiguous)
     /// into `buf` as forward_yuv.wgsl reads it: Y rows, then U rows, then V rows, packed.
     fn write_yuv_frame(&self, buf: &wgpu::Buffer, y: &ArrayView3<u16>, u: &ArrayView3<u16>, v: &ArrayView3<u16>, f: usize) {
@@ -589,8 +604,31 @@ impl Whole {
 /// files in, editing codecs out), converted on the GPU so a quarter as many bytes cross the bus.
 pub enum Io<'a, 'b> {
     Rgb { input: ArrayView4<'a, f32>, out: &'b mut ArrayViewMut4<'a, f32>, in_whole: Option<&'b Whole>, out_whole: Option<&'b Whole> },
-    Yuv { y: ArrayView3<'a, u16>, u: ArrayView3<'a, u16>, v: ArrayView3<'a, u16>,
-          oy: ArrayViewMut3<'a, u16>, ou: ArrayViewMut3<'a, u16>, ov: ArrayViewMut3<'a, u16>, full_range: bool },
+    Yuv { input: YuvIn<'a>, oy: ArrayViewMut3<'a, u16>, ou: ArrayViewMut3<'a, u16>, ov: ArrayViewMut3<'a, u16>, full_range: bool },
+}
+
+/// 10-bit 4:2:2 input for one piece: planes in u16, or v210 frames (6 pixels in four 32-bit words,
+/// a third fewer bytes than the planes: ffmpeg writes it faster and less crosses the bus), whole
+/// rows [T][H][row words] of which the piece is the w columns from x0 (a multiple of 4).
+pub enum YuvIn<'a> {
+    Planar { y: ArrayView3<'a, u16>, u: ArrayView3<'a, u16>, v: ArrayView3<'a, u16> },
+    V210 { src: ArrayView3<'a, u32>, x0: usize, w: usize },
+}
+
+impl YuvIn<'_> {
+    fn dim(&self) -> (usize, usize, usize) {
+        match self {
+            YuvIn::Planar { y, .. } => y.dim(),
+            YuvIn::V210 { src, w, .. } => (src.dim().0, src.dim().1, *w),
+        }
+    }
+    /// For v210: the first and one-past-last group of 6 pixels covering the piece.
+    fn groups(&self) -> (usize, usize) {
+        match self {
+            YuvIn::Planar { .. } => (0, 0),
+            YuvIn::V210 { x0, w, .. } => (x0 / 6, (x0 + w).div_ceil(6)),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -603,7 +641,7 @@ pub fn run(
 ) {
     let t_start = std::time::Instant::now();
     let yuv = matches!(io, Io::Yuv { .. });
-    let (t_len, h, w) = match &io { Io::Rgb { input, .. } => { let d = input.dim(); (d.0, d.1, d.2) } Io::Yuv { y, .. } => y.dim() };
+    let (t_len, h, w) = match &io { Io::Rgb { input, .. } => { let d = input.dim(); (d.0, d.1, d.2) } Io::Yuv { input, .. } => input.dim() };
     let (t, hh, ww) = (t_len as u32, h as u32, w as u32);
     let nbx = (ww + 8) / 8 + 1;
     let nby = (hh + 8) / 8 + 1;
@@ -656,10 +694,20 @@ pub fn run(
             (base.in_off, base.in_st, base.in_sy, base.in_sx) = (*off, st[0] as u32, st[1] as u32, st[2] as u32);
             buf.clone()
         }
-        (_, Io::Yuv { full_range, .. }) => {
+        (_, Io::Yuv { input, full_range, .. }) => {
             // one frame of packed Y, U, V (forward_yuv.wgsl); pad2 bit 2: full-range input
             base.pad2 |= 2 | if *full_range { 4 } else { 0 };
-            gpu.empty(h * w.div_ceil(2) * 2)
+            match input {
+                YuvIn::Planar { .. } => gpu.empty(h * w.div_ceil(2) * 2),
+                YuvIn::V210 { x0, .. } => {
+                    // or one frame of the v210 groups covering the piece; pad2 bit 8: v210, with
+                    // in_off the piece's first pixel within the groups and in_sy their row words
+                    let (g0, g1) = input.groups();
+                    base.pad2 |= 8;
+                    (base.in_off, base.in_sy) = ((x0 - 6 * g0) as u32, (4 * (g1 - g0)) as u32);
+                    gpu.empty(h * 4 * (g1 - g0))
+                }
+            }
         }
         _ => {
             // copied in one frame at a time (below) into a one-frame buffer, so in_st = 0
@@ -688,7 +736,11 @@ pub fn run(
             let t0 = std::time::Instant::now();
             match &io {
                 Io::Rgb { input, .. } => gpu.write_frames(&b_in, input, a, b, 0),
-                Io::Yuv { y, u, v, .. } => gpu.write_yuv_frame(&b_in, y, u, v, a),
+                Io::Yuv { input: YuvIn::Planar { y, u, v }, .. } => gpu.write_yuv_frame(&b_in, y, u, v, a),
+                Io::Yuv { input: input @ YuvIn::V210 { src, .. }, .. } => {
+                    let (g0, g1) = input.groups();
+                    gpu.write_v210_frame(&b_in, src, a, g0, g1)
+                }
             }
             t_up += t0.elapsed().as_secs_f64();
         }
@@ -1249,35 +1301,42 @@ fn denoise_tiles<'py>(
     .map_err(pyo3::exceptions::PyRuntimeError::new_err)
 }
 
-/// denoise_tiles for 10-bit 4:2:2 Y'CbCr: y [T][H][W] and u, v [T][H][W/2] (u16, the camera's
-/// samples; full_range: 0..1023, else legal) in, legal-range oy, ou, ov out (same shapes), converted
-/// to and from RGB on the GPU (forward_yuv.wgsl, final_yuv.wgsl), so a third as many bytes cross the
-/// bus each way as with float RGB. W, and every tile's x bounds, must be multiples of 4.
-/// out_first: oy, ou and ov hold frames out_first.. only (fewer frames than y), so a caller that
-/// keeps only some frames needn't hold output memory for the rest.
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (y, u, v, oy, ou, ov, tiles, fwd_tables, fwd_lo, fwd_step, matrix, inv_matrix, inv_tables, inv_lo, inv_step,
-                    tr=6, light_tr=2, th_y=2.39, th_c=3.58, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-                    energy_sigma=3.0, search_range=4, clog3_io=false, full_range=false, out_first=0))]
-#[allow(non_snake_case)]
-fn denoise_tiles_yuv<'py>(
-    py: Python<'py>, y: PyReadonlyArray3<'py, u16>, u: PyReadonlyArray3<'py, u16>, v: PyReadonlyArray3<'py, u16>,
-    mut oy: PyReadwriteArray3<'py, u16>, mut ou: PyReadwriteArray3<'py, u16>, mut ov: PyReadwriteArray3<'py, u16>,
-    tiles: Vec<[usize; 12]>, fwd_tables: PyReadonlyArray2<'py, f32>,
-    fwd_lo: f32, fwd_step: f32, matrix: PyReadonlyArray2<'py, f32>, inv_matrix: PyReadonlyArray2<'py, f32>,
-    inv_tables: PyReadonlyArray2<'py, f32>, inv_lo: PyReadonlyArray1<'py, f32>, inv_step: PyReadonlyArray1<'py, f32>,
-    tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
+/// The input of a 10-bit 4:2:2 call: planes, or v210 frames of a given width.
+enum YuvSrc<'a> {
+    Planar(ArrayView3<'a, u16>, ArrayView3<'a, u16>, ArrayView3<'a, u16>),
+    V210(ArrayView3<'a, u32>, usize),
+}
+
+impl<'a> YuvSrc<'a> {
+    fn dim(&self) -> (usize, usize, usize) {
+        match self { YuvSrc::Planar(y, ..) => y.dim(), YuvSrc::V210(src, w) => (src.dim().0, src.dim().1, *w) }
+    }
+    /// Frames s0..e0, rows y0..y1, columns x0..x1.
+    fn piece(&self, (s0, e0, y0, y1, x0, x1): (usize, usize, usize, usize, usize, usize)) -> YuvIn<'_> {
+        match self {
+            YuvSrc::Planar(y, u, v) => YuvIn::Planar {
+                y: y.slice(s![s0..e0, y0..y1, x0..x1]), u: u.slice(s![s0..e0, y0..y1, x0 / 2..x1 / 2]),
+                v: v.slice(s![s0..e0, y0..y1, x0 / 2..x1 / 2]),
+            },
+            YuvSrc::V210(src, _) => YuvIn::V210 { src: src.slice(s![s0..e0, y0..y1, ..]), x0, w: x1 - x0 },
+        }
+    }
+}
+
+/// The common part of denoise_tiles_yuv and denoise_tiles_v210.
+#[allow(clippy::too_many_arguments, non_snake_case)]
+fn tiles_yuv(
+    py: Python<'_>, name: &str, src: YuvSrc<'_>, mut oya: ArrayViewMut3<u16>, mut oua: ArrayViewMut3<u16>, mut ova: ArrayViewMut3<u16>,
+    tiles: Vec<[usize; 12]>, ft: Vec<f32>, fwd_lo: f32, fwd_step: f32, m: Vec<f32>, mi: Vec<f32>, it: Vec<f32>,
+    il: [f32; 3], is: [f32; 3], tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
     energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool, out_first: usize,
 ) -> PyResult<()> {
-    let (ya, ua, va) = (y.as_array(), u.as_array(), v.as_array());
-    let (mut oya, mut oua, mut ova) = (oy.as_array_mut(), ou.as_array_mut(), ov.as_array_mut());
-    let (t_len, h, w) = ya.dim();
-    let err = |m: &str| Err(pyo3::exceptions::PyValueError::new_err(format!("denoise_tiles_yuv: {m}")));
+    let (t_len, h, w) = src.dim();
+    let err = |m: &str| Err(pyo3::exceptions::PyValueError::new_err(format!("{name}: {m}")));
     if w % 4 != 0 { return err("the width must be a multiple of 4"); }
     let ot = oya.dim().0;
-    if ua.dim() != (t_len, h, w / 2) || va.dim() != (t_len, h, w / 2) || oya.dim() != (ot, h, w) || oua.dim() != (ot, h, w / 2) || ova.dim() != (ot, h, w / 2) {
-        return err("y must be [T][H][W], oy [OT][H][W], u and v [T][H][W/2], ou and ov [OT][H][W/2]");
+    if oya.dim() != (ot, h, w) || oua.dim() != (ot, h, w / 2) || ova.dim() != (ot, h, w / 2) {
+        return err("oy must be [OT][H][W], ou and ov [OT][H][W/2]");
     }
     for k in &tiles {
         let [S, E, Y0, Y1, X0, X1, s0, e0, y0, y1, x0, x1] = *k;
@@ -1287,20 +1346,13 @@ fn denoise_tiles_yuv<'py>(
         }
         if [X0, X1, x0, x1].iter().any(|x| x % 4 != 0) { return err("tile x bounds must be multiples of 4"); }
     }
-    let ft: Vec<f32> = fwd_tables.as_array().iter().cloned().collect();
-    let m: Vec<f32> = matrix.as_array().iter().cloned().collect();
-    let mi: Vec<f32> = inv_matrix.as_array().iter().cloned().collect();
-    let it: Vec<f32> = inv_tables.as_array().iter().cloned().collect();
-    let (il, is) = (inv_lo.as_array(), inv_step.as_array());
-    let (il, is) = ([il[0], il[1], il[2]], [is[0], is[1], is[2]]);
     py.detach(|| -> Result<(), String> {
         let gpu = gpu_ref().as_ref().map_err(|e| e.clone())?;
         pool_begin(&tiles.iter().map(|k| [k[1] - k[0], k[3] - k[2], k[5] - k[4], k[7] - k[6], k[9] - k[8], k[11] - k[10]]).collect::<Vec<_>>());
         for k in &tiles {
             let [S, E, Y0, Y1, X0, X1, s0, e0, y0, y1, x0, x1] = *k;
             let io = Io::Yuv {
-                y: ya.slice(s![S..E, Y0..Y1, X0..X1]), u: ua.slice(s![S..E, Y0..Y1, X0 / 2..X1 / 2]),
-                v: va.slice(s![S..E, Y0..Y1, X0 / 2..X1 / 2]),
+                input: src.piece((S, E, Y0, Y1, X0, X1)),
                 oy: oya.slice_mut(s![s0 - out_first..e0 - out_first, y0..y1, x0..x1]),
                 ou: oua.slice_mut(s![s0 - out_first..e0 - out_first, y0..y1, x0 / 2..x1 / 2]),
                 ov: ova.slice_mut(s![s0 - out_first..e0 - out_first, y0..y1, x0 / 2..x1 / 2]), full_range,
@@ -1314,10 +1366,75 @@ fn denoise_tiles_yuv<'py>(
     .map_err(pyo3::exceptions::PyRuntimeError::new_err)
 }
 
+fn vec_of<D: numpy::ndarray::Dimension>(a: &numpy::PyReadonlyArray<'_, f32, D>) -> Vec<f32> {
+    a.as_array().iter().cloned().collect()
+}
+
+/// denoise_tiles for 10-bit 4:2:2 Y'CbCr: y [T][H][W] and u, v [T][H][W/2] (u16, the camera's
+/// samples; full_range: 0..1023, else legal) in, legal-range oy, ou, ov out (same shapes), converted
+/// to and from RGB on the GPU (forward_yuv.wgsl, final_yuv.wgsl), so a third as many bytes cross the
+/// bus each way as with float RGB. W, and every tile's x bounds, must be multiples of 4.
+/// out_first: oy, ou and ov hold frames out_first.. only (fewer frames than y), so a caller that
+/// keeps only some frames needn't hold output memory for the rest.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (y, u, v, oy, ou, ov, tiles, fwd_tables, fwd_lo, fwd_step, matrix, inv_matrix, inv_tables, inv_lo, inv_step,
+                    tr=6, light_tr=2, th_y=2.39, th_c=3.58, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
+                    energy_sigma=3.0, search_range=4, clog3_io=false, full_range=false, out_first=0))]
+fn denoise_tiles_yuv<'py>(
+    py: Python<'py>, y: PyReadonlyArray3<'py, u16>, u: PyReadonlyArray3<'py, u16>, v: PyReadonlyArray3<'py, u16>,
+    mut oy: PyReadwriteArray3<'py, u16>, mut ou: PyReadwriteArray3<'py, u16>, mut ov: PyReadwriteArray3<'py, u16>,
+    tiles: Vec<[usize; 12]>, fwd_tables: PyReadonlyArray2<'py, f32>,
+    fwd_lo: f32, fwd_step: f32, matrix: PyReadonlyArray2<'py, f32>, inv_matrix: PyReadonlyArray2<'py, f32>,
+    inv_tables: PyReadonlyArray2<'py, f32>, inv_lo: PyReadonlyArray1<'py, f32>, inv_step: PyReadonlyArray1<'py, f32>,
+    tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
+    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool, out_first: usize,
+) -> PyResult<()> {
+    let (ya, ua, va) = (y.as_array(), u.as_array(), v.as_array());
+    let (t_len, h, w) = ya.dim();
+    if ua.dim() != (t_len, h, w / 2) || va.dim() != (t_len, h, w / 2) {
+        return Err(pyo3::exceptions::PyValueError::new_err("denoise_tiles_yuv: y must be [T][H][W], u and v [T][H][W/2]"));
+    }
+    let (il, is) = (inv_lo.as_array(), inv_step.as_array());
+    tiles_yuv(py, "denoise_tiles_yuv", YuvSrc::Planar(ya, ua, va), oy.as_array_mut(), ou.as_array_mut(), ov.as_array_mut(),
+        tiles, vec_of(&fwd_tables), fwd_lo, fwd_step, vec_of(&matrix), vec_of(&inv_matrix), vec_of(&inv_tables),
+        [il[0], il[1], il[2]], [is[0], is[1], is[2]], tr, light_tr, th_y, th_c, tex_lo, tex_hi, hp_sigma,
+        energy_sigma, search_range, clog3_io, full_range, out_first)
+}
+
+/// denoise_tiles_yuv with v210 input: frames [T][H][row words] as ffmpeg's v210 encoder writes
+/// them (6 pixels in four 32-bit words; rows padded to 48 pixels), `width` pixels wide. A third
+/// fewer bytes than the planes come from ffmpeg and cross the bus, and the output is the same.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (frames, width, oy, ou, ov, tiles, fwd_tables, fwd_lo, fwd_step, matrix, inv_matrix, inv_tables, inv_lo, inv_step,
+                    tr=6, light_tr=2, th_y=2.39, th_c=3.58, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
+                    energy_sigma=3.0, search_range=4, clog3_io=false, full_range=false, out_first=0))]
+fn denoise_tiles_v210<'py>(
+    py: Python<'py>, frames: PyReadonlyArray3<'py, u32>, width: usize,
+    mut oy: PyReadwriteArray3<'py, u16>, mut ou: PyReadwriteArray3<'py, u16>, mut ov: PyReadwriteArray3<'py, u16>,
+    tiles: Vec<[usize; 12]>, fwd_tables: PyReadonlyArray2<'py, f32>,
+    fwd_lo: f32, fwd_step: f32, matrix: PyReadonlyArray2<'py, f32>, inv_matrix: PyReadonlyArray2<'py, f32>,
+    inv_tables: PyReadonlyArray2<'py, f32>, inv_lo: PyReadonlyArray1<'py, f32>, inv_step: PyReadonlyArray1<'py, f32>,
+    tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
+    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool, out_first: usize,
+) -> PyResult<()> {
+    let fa = frames.as_array();
+    if fa.dim().2 < 4 * width.div_ceil(6) {
+        return Err(pyo3::exceptions::PyValueError::new_err("denoise_tiles_v210: rows are shorter than width pixels of v210"));
+    }
+    let (il, is) = (inv_lo.as_array(), inv_step.as_array());
+    tiles_yuv(py, "denoise_tiles_v210", YuvSrc::V210(fa, width), oy.as_array_mut(), ou.as_array_mut(), ov.as_array_mut(),
+        tiles, vec_of(&fwd_tables), fwd_lo, fwd_step, vec_of(&matrix), vec_of(&inv_matrix), vec_of(&inv_tables),
+        [il[0], il[1], il[2]], [is[0], is[1], is[2]], tr, light_tr, th_y, th_c, tex_lo, tex_hi, hp_sigma,
+        energy_sigma, search_range, clog3_io, full_range, out_first)
+}
+
 #[pymodule]
 fn gigdenoise_gpu(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(denoise_tiles, m)?)?;
     m.add_function(wrap_pyfunction!(denoise_tiles_yuv, m)?)?;
+    m.add_function(wrap_pyfunction!(denoise_tiles_v210, m)?)?;
     m.add_function(wrap_pyfunction!(adapter, m)?)?;
     m.add_function(wrap_pyfunction!(max_binding, m)?)?;
     m.add_function(wrap_pyfunction!(discrete_memory, m)?)?;

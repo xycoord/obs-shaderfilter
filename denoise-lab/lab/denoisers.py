@@ -523,4 +523,27 @@ def gpu_blend_yuv(y, u, v, full_range, tr=6, light_tr=2, thsad=300, thsadc=450, 
     return out
 
 
+def v210_row_words(w):
+    """32-bit words in one row of a v210 frame w pixels wide (rows are padded to 48 pixels)."""
+    return (w + 47) // 48 * 32
+
+
+def gpu_blend_v210(frames, width, full_range, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_hi=1.0,
+                   hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None):
+    """gpu_blend_yuv with v210 input, as ffmpeg's v210 encoder writes it: frames is uint32
+    [T][H][v210_row_words(width)]. A third fewer bytes than the planes; the same output. (ffmpeg's
+    v210 keeps samples within 4..1019; camera C-Log3 stays well inside that.)"""
+    import gigdenoise_gpu
+    t_len, h = frames.shape[:2]
+    w = width
+    tiles = _gpu_tiles(t_len, h, w, tr, margin, mem_mb, keep, align=4)
+    if out is None:
+        out = (np.empty((t_len, h, w), np.uint16), np.empty((t_len, h, w // 2), np.uint16), np.empty((t_len, h, w // 2), np.uint16))
+    out_first = keep[0] if keep is not None and out[0].shape[0] < t_len else 0
+    gigdenoise_gpu.denoise_tiles_v210(frames, w, *out, tiles, *_gpu_tables(), **_gpu_params(
+        tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range),
+        clog3_io=True, full_range=bool(full_range), out_first=out_first)
+    return out
+
+
 DENOISERS["gpu_blend"] = (gpu_blend, {})

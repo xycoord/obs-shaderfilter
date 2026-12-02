@@ -163,8 +163,17 @@ def denoise(src, dst, info, a):
     # sixth of the CPU time), leaving the CPU and memory bandwidth to the GPU and the encoder; ffmpeg
     # falls back to software if it can't.
     hw = ["-hwaccel", "videotoolbox"] if sys.platform == "darwin" else []
+    # Widths that are a multiple of 4 (1080p, 4K) go through the GPU as the camera's own 10-bit
+    # 4:2:2 samples, a third of the bytes of float RGB and no CPU conversion; other widths as float
+    # RGB, converted on the CPU. The samples come from ffmpeg as v210 (6 pixels in 16 bytes): a third
+    # fewer bytes than yuv422p10le planes, which ffmpeg also writes faster (4K 66 against 58 fps on an
+    # i5-13500) and the GPU unpacks for nothing; same output. GIGDENOISE_V210=0 uses the planes.
+    yuv = w % 4 == 0 and hasattr(g, "denoise_tiles_yuv")
+    v210 = yuv and hasattr(g, "denoise_tiles_v210") and os.environ.get("GIGDENOISE_V210", "1") != "0"
+    rw = denoisers.v210_row_words(w)
+    raw_out = ["-c:v", "v210", "-f", "rawvideo"] if v210 else ["-f", "rawvideo", "-pix_fmt", "yuv422p10le"]
     dec, dec_out = decoder(["ffmpeg", "-v", "error", *hw, *ss, "-i", str(src), *t, "-map", "0:v:0", "-fps_mode", "passthrough",
-                            "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-"])
+                            *raw_out, "-"])
     # The frames are BT.709 legal range, and the input must say both: the output is tagged BT.709, and
     # with the input's matrix unstated ffmpeg converted it from BT.601 to BT.709 before encoding,
     # shifting colours (skin towards magenta, luma down 3-5 codes; fixed 2026-12-02).
@@ -180,13 +189,11 @@ def denoise(src, dst, info, a):
     # ran at 6.7-6.8 fps against 6.1-6.9 (the GPU work per frame is within 10 % either way).
     k = 48 if w * h <= 2_100_000 else 12 if sys.platform == "darwin" else 24
     k = int(os.environ.get("GIGDENOISE_CLIP_K", k))  # for measuring
-    # Widths that are a multiple of 4 (1080p, 4K) go through the GPU as the camera's own 10-bit
-    # 4:2:2 samples (gpu_blend_yuv), a third of the bytes of float RGB and no CPU conversion; other
-    # widths as float RGB, converted on the CPU.
-    yuv = w % 4 == 0 and hasattr(g, "denoise_tiles_yuv")
     L = k + 2 * TR
 
     def new_buf():
+        if v210:
+            return [np.empty((L, h, rw), np.uint32)]
         if yuv:
             return [np.empty((L, h, w), np.uint16), np.empty((L, h, w2), np.uint16), np.empty((L, h, w2), np.uint16)]
         return [np.empty((L, h, w, 3), np.float32)]
@@ -206,7 +213,7 @@ def denoise(src, dst, info, a):
             n = 0
             while n < k:
                 j = 2 * TR + n
-                if yuv:                                  # each plane read straight into its buffer
+                if yuv:                                  # the frame (or each plane) read straight into place
                     if not all(read_into(dec_out, arr[j]) for arr in ins[bi]):
                         eof = True
                         break
@@ -293,7 +300,10 @@ def denoise(src, dst, info, a):
             c3 = time.time()
             m = 2 * TR + n - i0
             keep = (done - first, end - first)
-            if yuv:
+            if v210:
+                denoisers.gpu_blend_v210(ins[bi][0][i0:2 * TR + n], w, info["range"] == "pc", keep=keep,
+                                         out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]))
+            elif yuv:
                 yi, ui, vi = (arr[i0:2 * TR + n] for arr in ins[bi])
                 denoisers.gpu_blend_yuv(yi, ui, vi, info["range"] == "pc", keep=keep,
                                         out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]))
