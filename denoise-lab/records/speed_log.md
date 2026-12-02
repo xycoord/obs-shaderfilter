@@ -1095,3 +1095,44 @@ reads of the averaged planes stay).
 **Made the default (2026-12-02, the user's call):** `GIGDENOISE_CHAIN=0` gives the old search, bit
 for bit. With the shared output conversion too, the 4K clip tool runs at 28.3 fps (twice) against
 27.1 with the old search; the clip tool test passes.
+
+### After merging the chained search and shared output conversion; 16-bit planes on Metal (2026-12-02, M1 Pro)
+
+Merged at e5a0233. One real 24-frame 4K call (12 kept, as the Mac's clip tool makes them), GPU
+stage times from `GIGDENOISE_PROFILE`, two runs each, alternated:
+
+| | full call (min) | search | output conversion |
+|---|---|---|---|
+| chained search, shared output conversion (the PC's defaults) | 1315-1336 ms | 567-575 ms | 73 |
+| `GIGDENOISE_CHAIN=0` | 1364-1381 | 627-628 | 73 |
+| chained, the previous `final_yuv.wgsl` | 1332-1336 | 568-571 | 84 |
+
+Both help here too: the search 9 % faster, the output conversion 84 -> 73 ms (1-code differences in a
+handful of samples, the Metal compiler ordering the arithmetic differently). `quality.py` with the
+chained search: A +0.087 / +0.100 dB, B -0.002 / -0.011, C -0.001 / 0.0, the same as the PC's.
+Clip tool timings for these alone were within the run-to-run noise (9.8-11.0 fps against 9.7-10.1).
+
+**16-bit planes (council: Gemini; the PC's bound was 4 % of a call there, but suggested for the
+Mac's memory).** With Metal's pixel-at-a-time planes, `forward.wgsl` / `forward_yuv.wgsl` now store
+(Y, U) and (V, 0) as two words of 16-bit floats, 8 bytes a pixel instead of 16, and
+`degrain_px.wgsl` reads them through `px_at()` (lib.rs swaps in the unpacking). The level-0
+brightness the search uses stays f32, so the search is untouched. The planner plans 18 bytes per
+pixel-frame on Metal instead of 26, so the clip tool's 24-frame 4K call fits the 4 GB budget in one
+piece, and with one piece the frame ring (kept frames carried on the GPU between calls) applies.
+
+- One real call: 1066-1135 ms against 1273-1287 (averaging 275 -> 204 ms, upload 153 -> 102,
+  forward 106 -> 74, blurs 55 -> 39; search 560 -> 518 from the one piece).
+- Clip tool, 20 s of real 4K, alternated: **12.8, 13.0 fps against 9.9, 10.7**; peak memory 5.3 GB
+  against 4.8.
+- Output: against f32 planes in the same one piece, at most 1 code in 0.07-0.43 % of samples. Against
+  the default before (two column tiles), up to 41 codes in 3-5 % of samples, which is the tiling
+  change (one piece is what an untiled run gives), not the rounding. `quality.py`: the same as f32
+  to three decimals.
+- `climb.py` (13 synthetic frames): 1080p 0.0066 -> 0.0061 s/MP; 4K within noise (swap was full).
+  New baseline saved as `half`.
+- `tests/test_denoise_clip.py`: the chunked runs are still identical to whole-clip runs. Its check of
+  the GPU's Y'CbCr conversions with the averaging switched off now allows 3 codes when 16-bit planes
+  are on (3 codes in 0.011 % of samples; 1 with f32).
+
+On by default with Metal's planes; `GIGDENOISE_HALF=0` keeps f32. Untried elsewhere (the PC's
+separate planes are f32; its bound was 4 % of a call).

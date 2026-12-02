@@ -10,6 +10,7 @@
 // (or with PLANES_PX all three in planes, [T][H][W][4]).
 @group(0) @binding(4) var<storage, read_write> planes: array<f32>;
 const PLANES_PX: bool = false;
+const HALF_PX: bool = false;      // with PLANES_PX: 16-bit planes, two words a pixel (lib.rs half_px)
 @group(0) @binding(5) var<storage, read_write> lum0: array<f32>;   // [T][H][W]
 @group(0) @binding(6) var<storage, read_write> pl2: array<f32>;    // [T][H][W]
 
@@ -81,9 +82,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let a = f - f32(i);
         v[c] = tab[c * P.fwd_n + i] * (1.0 - a) + tab[c * P.fwd_n + i + 1u] * a;
     }
-    for (var p = 0u; p < 3u; p++) {
-        let z = mat[p * 3u] * v[0] + mat[p * 3u + 1u] * v[1] + mat[p * 3u + 2u] * v[2];
-        if (PLANES_PX) { planes[pix * 4u + p] = z; if (p == 0u) { lum0[pix] = z; } }
-        else if (p == 0u) { lum0[pix] = z; } else if (p == 1u) { planes[pix] = z; } else { pl2[pix] = z; }
-    }
+    let z0 = mat[0] * v[0] + mat[1] * v[1] + mat[2] * v[2];
+    let z1 = mat[3] * v[0] + mat[4] * v[1] + mat[5] * v[2];
+    let z2 = mat[6] * v[0] + mat[7] * v[1] + mat[8] * v[2];
+    lum0[pix] = z0;
+    if (PLANES_PX && HALF_PX) {
+        // 16-bit floats, (Y, U) and (V, 0), stored through the f32 view of the buffer
+        planes[pix * 2u] = bitcast<f32>(pack2x16float(vec2(z0, z1)));
+        planes[pix * 2u + 1u] = bitcast<f32>(pack2x16float(vec2(z2, 0.0)));
+    } else if (PLANES_PX) {
+        planes[pix * 4u] = z0; planes[pix * 4u + 1u] = z1; planes[pix * 4u + 2u] = z2;
+    } else { planes[pix] = z1; pl2[pix] = z2; }
 }

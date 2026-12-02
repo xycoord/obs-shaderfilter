@@ -12,7 +12,10 @@
 // MDegrain-style weighted average, gathered per output pixel from the 2x2 overlapping 16x16
 // blocks that cover it (sin^2 windows sum to 1). Writes the strong (all refs) and light (refs
 // within light_tr) results for all three planes.
-@group(0) @binding(1) var<storage, read> planes: array<vec4<f32>>; // [T][H][W] (Y, U, V, -)
+// [T][H][W] (Y, U, V, -); lib.rs swaps in two words of 16-bit floats, (Y, U) and (V, 0), by default
+// (half_px; GIGDENOISE_HALF=0 keeps f32)
+@group(0) @binding(1) var<storage, read> planes: array<vec4<f32>>;
+fn px_at(i: u32) -> vec4<f32> { return planes[i]; }
 @group(0) @binding(2) var<storage, read> lookup: array<i32>;   // [T][2*tr] pair index or -1
 @group(0) @binding(3) var<storage, read> fvx: array<i32>;      // finest [npairs][nby][nbx]
 @group(0) @binding(4) var<storage, read> fvy: array<i32>;
@@ -57,7 +60,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
     }
     workgroupBarrier();
     if (id.x >= P.w || id.y >= P.h || t >= P.t) { return; }
-    let c = planes[(slot(t) * P.h + id.y) * P.w + id.x];
+    let c = px_at((slot(t) * P.h + id.y) * P.w + id.x);
     var as0 = 0.0; var as1 = 0.0; var as2 = 0.0;
     var al0 = 0.0; var al1 = 0.0; var al2 = 0.0;
     for (var b = 0u; b < 4u; b++) {
@@ -72,7 +75,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
             let rf = slot(select(t + 1u + k / 2u, t - 1u - k / 2u, (k & 1u) == 0u));   // its slot
             let cx = clamp(x + bitcast<i32>(e.x), 0, i32(P.w) - 1);
             let cy = clamp(y + bitcast<i32>(e.y), 0, i32(P.h) - 1);
-            let v = planes[(rf * P.h + u32(cy)) * P.w + u32(cx)];
+            let v = px_at((rf * P.h + u32(cy)) * P.w + u32(cx));
             vs0 += wy * v.x; vs1 += wc * v.y; vs2 += wc * v.z; nsy += wy; nsc += wc;
             if (k / 2u + 1u <= P.light_tr) { vl0 += wy * v.x; vl1 += wc * v.y; vl2 += wc * v.z; nly += wy; nlc += wc; }
         }

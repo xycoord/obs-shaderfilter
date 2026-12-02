@@ -71,6 +71,12 @@ pub struct Gpu {
     metal_import: bool,
     /// The colour planes stored a pixel at a time (Y, U, V, unused) for degrain_px.wgsl.
     planes_px: bool,
+    /// With planes_px: the planes as 16-bit floats, (Y, U) and (V, 0) in two words, 8 bytes a pixel
+    /// instead of 16 (forward.wgsl, degrain_px.wgsl). On by default with planes_px (GIGDENOISE_HALF=0:
+    /// f32). On an M1 Pro a 24-frame 4K clip-tool call then fits in one piece, so the frame ring
+    /// applies: 4K clip tool 10 -> 13 fps; the rounding changes at most 1 code in under 0.5 % of
+    /// samples (records/speed_log.md, 2026-12-02).
+    half_px: bool,
     /// blur_win.wgsl (outputs slid along the blur's axis, hp2 folded in) instead of blur.wgsl + hp2.wgsl.
     blur_win: bool,
     /// Blur outputs per thread along the blur's axis (blur_win.wgsl's BN; 1 for blur.wgsl).
@@ -183,6 +189,7 @@ impl Gpu {
         // degrain_px was 41 ms against 31, and its forward pass 6.6 against 5.1). GIGDENOISE_DEGRAIN=px/once
         // overrides.
         let planes_px = std::env::var("GIGDENOISE_DEGRAIN").map(|v| v == "px").unwrap_or(info.backend == wgpu::Backend::Metal);
+        let half_px = planes_px && std::env::var("GIGDENOISE_HALF").map(|v| v != "0").unwrap_or(true);
         // Blurs: blur_win.wgsl (and blur4.wgsl, see run()) on Metal, where they took blur + hp2 from
         // 62 to 22 ms on an M1 Pro with the same output, and on Nvidia, where they beat blur.wgsl's
         // workgroup-memory strip (RTX 2070 SUPER: 12.4 -> 7.5 ms at 1080p, 45 -> 22 ms at 4K, same
@@ -261,6 +268,10 @@ impl Gpu {
                     .replace("const WY: u32 = 8u;", &format!("const WY: u32 = {}u;", shape.1))
                     .replace("const CUR_TILE: bool = false;", &format!("const CUR_TILE: bool = {cur_tile};"))
                     .replace("const PLANES_PX: bool = false;", &format!("const PLANES_PX: bool = {planes_px};"))
+                    .replace("const HALF_PX: bool = false;", &format!("const HALF_PX: bool = {half_px};"))
+                    .replace("@group(0) @binding(1) var<storage, read> planes: array<vec4<f32>>;\nfn px_at(i: u32) -> vec4<f32> { return planes[i]; }",
+                             if half_px { "@group(0) @binding(1) var<storage, read> planes: array<vec2<u32>>;\nfn px_at(i: u32) -> vec4<f32> { let q = planes[i]; return vec4(unpack2x16float(q.x), unpack2x16float(q.y)); }" }
+                             else { "@group(0) @binding(1) var<storage, read> planes: array<vec4<f32>>;\nfn px_at(i: u32) -> vec4<f32> { return planes[i]; }" })
                     .replace("const BN: u32 = 1u;", &format!("const BN: u32 = {blur_n}u;"))
                     // Without the patch, declare no workgroup memory: Metal reserves it even when unused.
                     .replace("var<workgroup> tile: array<u32, TW * TH>;", if cur_tile { "var<workgroup> tile: array<u32, TW * TH>;" } else { "var<workgroup> tile: array<u32, 1>;" })
@@ -319,7 +330,7 @@ impl Gpu {
         // than two (1080p 260 -> 196 ms per 13 frames); at 3200x1800 and 4K one and two were the same.
         // lab/denoisers.py's _gpu_plan budgets the second frame's buffers by the same rule.
         let batch2_px = if info.backend == wgpu::Backend::Metal { 4_000_000 } else { 0 };
-        Ok(Gpu { max_binding, discrete_mem, budget, wg, host, metal_import, planes_px, blur_win, blur_n, batch2_px, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
+        Ok(Gpu { max_binding, discrete_mem, budget, wg, host, metal_import, planes_px, half_px, blur_win, blur_n, batch2_px, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
     }
 
     /// A storage buffer holding `bytes`, at least one word long: a binding can't be empty, which a
@@ -408,6 +419,11 @@ impl Gpu {
     /// Wrap the memory holding `len` bytes at `ptr` as a GPU buffer, in place. Returns the buffer
     /// and the word offset of `ptr` inside it (the buffer starts at the page holding `ptr`).
     /// The memory must stay valid, and not be touched by the CPU, until the buffer is destroyed.
+    /// Words a pixel of the pixel-at-a-time planes takes: 4 (f32 Y, U, V, unused) or 2 (half_px).
+    fn px_words(&self) -> usize {
+        if self.half_px { 2 } else { 4 }
+    }
+
     unsafe fn import(&self, ptr: *const u8, len: usize) -> Option<(wgpu::Buffer, u32)> {
         #[cfg(target_os = "macos")]
         if self.metal_import {
@@ -653,7 +669,7 @@ impl YuvIn<'_> {
 /// only its new frames. Each slot remembers a hash of its frame's input, so a carried frame that
 /// isn't the one in the ring is caught and everything is computed afresh.
 struct FrameStore {
-    key: (usize, usize, bool),          // h, w, planes_px
+    key: (usize, usize, bool, bool),    // h, w, planes_px, half_px
     ring: usize,
     planes: (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer),   // as run() binds them: plane 1 (or px), plane 0, plane 2
     pyr: Vec<wgpu::Buffer>,             // f32 levels 1..
@@ -705,11 +721,11 @@ impl FrameStore {
             })
         };
         let one = ring * h * w;
-        let planes = if gpu.planes_px { (alloc(4 * one), alloc(one), alloc(1)) } else { (alloc(one), alloc(one), alloc(one)) };
+        let planes = if gpu.planes_px { (alloc(gpu.px_words() * one), alloc(one), alloc(1)) } else { (alloc(one), alloc(one), alloc(one)) };
         let dims = level_dims(w as u32, h as u32);
         let pyr = dims[1..].iter().map(|&(wl, hl)| alloc((wl * hl) as usize * ring)).collect();
         let packed = dims.iter().map(|&(wl, hl)| alloc(packed_words(wl, hl) * ring)).collect();
-        FrameStore { key: (h, w, gpu.planes_px), ring, planes, pyr, packed, base: 0, last_t: 0, hashes: vec![0; ring], bytes }
+        FrameStore { key: (h, w, gpu.planes_px, gpu.half_px), ring, planes, pyr, packed, base: 0, last_t: 0, hashes: vec![0; ring], bytes }
     }
 }
 
@@ -863,7 +879,7 @@ pub fn run(
         // call is shorter (no frames carried), so the second rebuilds it once, at full size.
         let ring = t_len;
         let mut st = STORE.with(|s| s.borrow_mut().take())
-            .filter(|st| st.key == (h, w, gpu.planes_px) && st.ring >= t_len)
+            .filter(|st| st.key == (h, w, gpu.planes_px, gpu.half_px) && st.ring >= t_len)
             .unwrap_or_else(|| { drop_store(); FrameStore::new(gpu, h, w, ring) });
         let hashes: Vec<u64> = (0..t_len).map(|f| frame_hash(&io, f)).collect();
         let mut c = c.min(t_len).min(st.last_t);
@@ -879,7 +895,7 @@ pub fn run(
     let (b_planes, levels0, b_pl2) = if let Some(st) = &store {
         (st.planes.0.clone(), st.planes.1.clone(), st.planes.2.clone())
     } else if gpu.planes_px {
-        (gpu.empty(4 * one_plane), gpu.empty(one_plane), gpu.empty(1))
+        (gpu.empty(gpu.px_words() * one_plane), gpu.empty(one_plane), gpu.empty(1))
     } else {
         (gpu.empty(one_plane), gpu.empty(one_plane), gpu.empty(one_plane))
     };

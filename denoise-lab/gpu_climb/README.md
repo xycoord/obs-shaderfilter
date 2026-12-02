@@ -203,6 +203,12 @@ after the M1 Pro's" on). What touches Metal, and what to check there:
   a call here, but would also halve the Mac's frame store in shared memory. Outputs now carry a
   version stamp in their comment tag. Real-footage guard: `gpu_climb/real_guard.py` (needs the
   git-ignored `testset/pc_annlui`, PC only for now).
+- **Done on the M1 Pro (2026-12-02, later):** the chained search (search 9 % faster) and the shared
+  output conversion (84 -> 73 ms) help there too, and pass `quality.py` the same as on the PC. The
+  Mac also now stores its pixel-at-a-time planes as 16-bit floats (`GIGDENOISE_HALF=0` for f32):
+  a 24-frame 4K call fits in one piece, so the frame ring applies, and the 4K clip tool went from
+  about 10 to about 13 fps (at most 1 code different from f32 in under 0.5 % of samples). New
+  `climb.py` baseline there: `half`. See the speed log's 2026-12-02 M1 Pro sections.
 
 ## Latest from the RTX 2070 SUPER session (2026-12-01): read this first on the Mac
 

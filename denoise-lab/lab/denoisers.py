@@ -371,7 +371,7 @@ DENOISERS["round8"] = (with_axis("grey", "rust_blend"), ROUND8_PARAMS)
 
 # --- GPU implementation (gpu/, built with `maturin develop --release`) ---------
 
-def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb, keep=None, plane_bytes=16, batch2_px=0):
+def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb, keep=None, plane_bytes=16, batch2_px=0, px=None):
     """Tiles and frame windows for gpu_blend: the split that processes the fewest pixels in all
     (tile margins and each window's tr frames of context each side are extra work), with a
     window's working set inside mem_mb and its largest buffer (the colour planes, plane_bytes per
@@ -381,7 +381,8 @@ def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb, keep=None, plane_
     Working set, measured on an RTX 2070 SUPER (2026-12-02): about 16.2 bytes per pixel per frame
     stay for every frame of a window (the three colour planes 12, plane 0 doubling as the level-0
     brightness; the pyramid, packed brightness and motion vectors about 4.2), planned as 18; on Metal
-    the planes are 16 bytes a pixel and the brightness 4 more, planned as 26. The averaging, blurs and
+    the planes are 8 bytes a pixel as 16-bit floats (16 with GIGDENOISE_HALF=0) and the brightness 4
+    more, planned as 18 (26). The averaging, blurs and
     output work one frame at a time in buffers of about 44 bytes per pixel, planned as 48 once, or
     twice for frames of up to batch2_px pixels, which go two a batch (Metal: 4 million; see batch2_px
     in gpu/src/lib.rs). The largest binding is one colour plane (4 bytes per pixel-frame), or the
@@ -389,8 +390,9 @@ def _gpu_plan(t_len, h, w, tr, margin, mem_mb, max_binding_mb, keep=None, plane_
     three planes in one binding: a 36-frame 4K window took two column tiles here; now it takes one.)"""
     k0, k1 = keep if keep is not None else (0, t_len)
     need = min(k1 + tr, t_len) - max(k0 - tr, 0)   # frames one window over the whole kept range reads
-    per_frame = plane_bytes + (4 if plane_bytes == 16 else 0) + 6
-    bind_bytes = plane_bytes if plane_bytes == 16 else 4
+    px = plane_bytes == 16 if px is None else px   # pixel-at-a-time planes (Metal), 16 or 8 bytes
+    per_frame = plane_bytes + (4 if px else 0) + 6
+    bind_bytes = plane_bytes if px else 4
     best = None
     for ny in range(1, 9):
         for nx in range(1, 9):
@@ -467,12 +469,13 @@ def _gpu_tiles(t_len, h, w, tr, margin, mem_mb, keep, align=1):
         free = getattr(gigdenoise_gpu, "available_memory", lambda: 0)()
         mem_mb = _gpu_mem_mb(gigdenoise_gpu.adapter(), gigdenoise_gpu.discrete_memory(), free)
     k0, k1 = keep if keep is not None else (0, t_len)
-    # The colour planes are 16 bytes per pixel with degrain_px.wgsl (Metal's default; GIGDENOISE_DEGRAIN
-    # overrides it), else 12.
+    # The colour planes are 8 bytes per pixel with degrain_px.wgsl (Metal's default; GIGDENOISE_DEGRAIN
+    # overrides it), as 16-bit floats (16 bytes with GIGDENOISE_HALF=0), else 12.
     import os
-    px16 = os.environ.get("GIGDENOISE_DEGRAIN", "px" if "(Metal)" in gigdenoise_gpu.adapter() else "") == "px"
+    px = os.environ.get("GIGDENOISE_DEGRAIN", "px" if "(Metal)" in gigdenoise_gpu.adapter() else "") == "px"
+    half = px and os.environ.get("GIGDENOISE_HALF", "1") != "0"   # 16-bit pixel-at-a-time planes (default)
     tiles_y, tiles_x, span = _gpu_plan(t_len, h, w, tr, margin, mem_mb, gigdenoise_gpu.max_binding() / 2 ** 20, (k0, k1),
-                                       plane_bytes=16 if px16 else 12,
+                                       plane_bytes=(8 if half else 16) if px else 12, px=px,
                                        batch2_px=4_000_000 if "(Metal)" in gigdenoise_gpu.adapter() else 0)
     th_, tw_ = -(-h // tiles_y), -(-w // tiles_x)
     tw_ = -(-tw_ // align) * align
