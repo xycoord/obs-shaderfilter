@@ -754,3 +754,31 @@ rounds 1-3 reach Metal, and round 2 every platform). `climb.py`: 1080p 0.0056 s/
 not captured) and then passed 4 times, with 9 more good runs of the tool on its clip; with this
 morning's DNxHR hang (before these changes) it points at an intermittent encoder-side failure. The
 test now prints the tool's output when that happens.
+
+### Hill climb on the averaging (2026-12-02, RTX 2070 SUPER)
+
+Same real 4K chunk and method as the search climb, timing `degrain` (`GIGDENOISE_PROFILE`); start
+315.4-315.8 ms per call (two tiles, 24 frames).
+
+What the time was (variants with wrong output): with no reference reads at all it still took 223
+ms, so the sample-sharing machinery (round 18) cost more than memory. Without the sharing it took
+281-288 ms, and then 74 ms without reference reads: the gathers were 210 of it.
+
+| Round | Change | Averaging (ms) | Result |
+|---|---|---|---|
+| 1 | no sample sharing between the 4 blocks (it used a private array indexed at run time) | 282-288 | kept, identical |
+| 2 | blocks outer, references inner, sums in registers | 555-563 | undone (a reference's 4 blocks read close together, which keeps the reads cached); 1-code differences |
+| 3 | one address per block and reference, planes by stride | 291-296 | undone |
+| 4 | sharing back, written out per block with named samples (no arrays); branches uniform per workgroup | 268.8 | kept, identical |
+| 5 | one chroma weight total per block instead of two equal ones (8 fewer registers) | 226-231 | kept, identical |
+| 6 | light result finished once its references are in, through a helper taking the sums | 313-320 | undone; 1-code differences |
+| 7 | reference count fixed at 12 (unrollable loop), as an experiment | 227-230 | undone (no gain) |
+
+Built in: 230 ms (−27 %). Output identical on the real chunk, on `climb.py` at 1080p and 4K, and
+under the Intel settings (Metal uses `degrain_px.wgsl`, unchanged). Synthetic and guard scenes,
+before → after: 4K benchmark 124 → 90 ms, scene A 30.3 → 21.4, B 25.0 → 18.3, C 27.6 → 18.4.
+`climb.py`: 1080p 0.0052 s/MP (93 fps), 4K 0.0058 (20.8 fps). Clip tool on 20 s of 4K: 19.1-19.3
+→ 20.3-20.4 fps, same output; `tests/test_denoise_clip.py` passes.
+
+Lesson: on this card the averaging was limited by how many threads fit (registers), not by memory
+once the arrays were gone; round 5 freed 8 registers a thread and gained 15 %.
