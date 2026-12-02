@@ -755,6 +755,26 @@ not captured) and then passed 4 times, with 9 more good runs of the tool on its 
 morning's DNxHR hang (before these changes) it points at an intermittent encoder-side failure. The
 test now prints the tool's output when that happens.
 
+### After merging the PC's 2026-12-02 work (M1 Pro)
+
+Merged up to `725bc9d` (encoder colour fix, pipe reads, `prores_aw` default without a hardware
+ProRes encoder, Nvidia search hill climb). Output identical to before the merge on `climb.py`
+(1080p and 4K); quality guard passes.
+
+- The search hill climb's passes also run on Metal (they're tied to NBR8 and SAD_INT). Switched off
+  one at a time with `GIGDENOISE_SUB` (`search_time.py --scene C`, 1080p, two rounds): the 16x16
+  polish's one-pass diagonals made the full-resolution search slower here (84.5-84.7 ms without,
+  88.1-88.2 with); the 8x8 diamond and diagonal passes help the coarser levels (11.1-11.4 ms with,
+  12.9-13.4 and 11.7-11.9 without). So Metal now sets `DIAG16 = false` in `search.wgsl` and keeps the
+  8x8 passes: 83.3 ms + 11.1-11.8, identical output.
+- The colour fix: 2 s of `V_0010C009` from last night's `Denoise clips.command` run (before the fix)
+  against the fixed tool: Y -0.99 codes on average (largest 19), Cb +0.63 (13), Cr -0.04 (8). Files
+  made before the fix keep that shift and should be redone.
+- `denoise_clip.py` now writes each result as `<name>_dn.part.mov` and renames it when the clip has
+  finished (removing it on Ctrl-C or an error), so a stopped run never leaves a file that a later run
+  skips as done. Tested with SIGINT (temporary file removed) and SIGHUP, as when the Terminal window
+  is closed (temporary file left, replaced by the next run).
+
 ### Hill climb on the averaging (2026-12-02, RTX 2070 SUPER)
 
 Same real 4K chunk and method as the search climb, timing `degrain` (`GIGDENOISE_PROFILE`); start
