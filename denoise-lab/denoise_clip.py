@@ -116,6 +116,10 @@ def convert_only(src, dst, info, a):
     subprocess.run(cmd, check=True)
 
 
+FF_PRIO = (getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+           if sys.platform == "win32" and os.environ.get("GIGDENOISE_FF_PRIO", "1") != "0" else 0)
+
+
 def decoder(cmd):
     """Start ffmpeg writing raw frames to a pipe; returns (process, unbuffered binary reader).
 
@@ -128,7 +132,7 @@ def decoder(cmd):
         r, w = _winapi.CreatePipe(None, 1 << 20)
         rfd, wfd = msvcrt.open_osfhandle(r, os.O_RDONLY), msvcrt.open_osfhandle(w, 0)
         try:
-            proc = subprocess.Popen(cmd, stdout=wfd)
+            proc = subprocess.Popen(cmd, stdout=wfd, creationflags=FF_PRIO)
         finally:
             os.close(wfd)
         return proc, os.fdopen(rfd, "rb", buffering=0)
@@ -161,11 +165,15 @@ def denoise(src, dst, info, a):
     hw = ["-hwaccel", "videotoolbox"] if sys.platform == "darwin" else []
     dec, dec_out = decoder(["ffmpeg", "-v", "error", *hw, *ss, "-i", str(src), *t, "-map", "0:v:0", "-fps_mode", "passthrough",
                             "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-"])
-    enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-color_range", "tv",
+    # The frames are BT.709 legal range, and the input must say both: the output is tagged BT.709, and
+    # with the input's matrix unstated ffmpeg converted it from BT.601 to BT.709 before encoding,
+    # shifting colours (skin towards magenta, luma down 3-5 codes; fixed 2026-12-02).
+    enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv422p10le",
+                            "-color_range", "tv", "-colorspace", "bt709",
                             "-s", f"{w}x{h}", "-r", info["fps"], "-i", "-", *ss, "-i", str(src), *t, "-map", "0:v"]
                            + (["-map", "1:a?"] if info["audio"] and a.codec != "raw" else [])
                            + [*codec_args(a.codec), *(tail_args(info, a) if a.codec != "raw" else []), str(dst)],
-                           stdin=subprocess.PIPE, bufsize=fsize)
+                           stdin=subprocess.PIPE, bufsize=fsize, creationflags=FF_PRIO)
 
     # New frames read per GPU call. On a Mac the CPU and GPU share memory, and at 4K 24 frames a call
     # peaked at 8.9 GB and pushed a 16 GB M1 Pro into swap; 12 peaks at 5.6 GB with no swapping and

@@ -645,3 +645,48 @@ frames in, 12 kept) search 144 pairs instead of 204. Callers that keep every fra
   happens only with zero-copy (a steady 237 ms with `GIGDENOISE_IMPORT=0`), and went away by itself
   after the heavy tool runs stopped, so it looks like the state of the input and output pages
   rather than any change here. Alternate builds when comparing 1080p.
+
+### Clip tool on the RTX 2070 SUPER after the M1 Pro's "kept frames only" search (2026-12-02)
+
+Twenty seconds of 4K from the Gerry Farrow gig (`V_0008C004`, 90 s in, or the same stretch copied
+locally), ProRes output, `--timing`; runs alternated with the build or option they're compared to.
+
+| change | 4K fps | main thread: GPU calls / wait for decode | output |
+|---|---|---|---|
+| merged `33655cb` (search only the kept frames' pairs) | 12.3-12.7 | 27.0-27.8 s / 7.6-8.4 s | identical |
+| decoder pipe made with a 1 MB buffer, frames read unbuffered straight into the chunk buffers | 13.6-13.9 | 29.4-31.2 / 1.1-1.8 | identical |
+| ProRes 422 from `prores_aw` (`--codec prores-fast`, now the default without a hardware encoder) | 16.0-16.3 | 27.0-27.8 / 0.8-0.9 | see below |
+| ffmpeg processes at below-normal priority | 16.7-16.9 (16.2-16.3 without) | 26.2-26.4 / 0.9 | identical |
+
+- **Pipe:** Python's Windows pipes have the system's default buffer; 4K yuv422p10le through one came
+  in at 23 fps with `read()` and copies, 41 unbuffered with `readinto`, 61 with a 1 MB pipe (ffmpeg's
+  decode alone: 72 to `-f null`). The encoder's side reached 89-96 fps either way, so it was left.
+- **Encoder:** on 5 s of raw denoised output, `prores_ks` LT 2.21 GB/min, luma 58.8 dB, 21 fps to
+  encode; `prores_aw` profile 2 ("standard") 1.86 GB/min, 59.5 dB luma, chroma 0.2 dB lower, 87 fps.
+  `prores_aw` sets quality, not rate, so its profiles don't line up with `prores_ks`'s. With
+  `prores_ks` the CPU was full (decode plus encode about 30 s of all cores per 20 s of footage) and
+  the GPU calls were 12 % slower; now decode and encode take about 40 % of the CPU and the GPU denoise
+  is about 90 % of the wall time.
+- **Not kept:** `GIGDENOISE_BATCH_FRAMES=2` (16.4 against 16.3, same output); chunk sizes 16 and 36
+  new frames (15.2 and 14.6 against 16.3; output differs by tiling); `GIGDENOISE_UNCHECKED` (now
+  also a list of shader names): all shaders 17.0-17.4 against 16.2-16.6, but `final_yuv` unchecked
+  changes 31 of 398 million chroma samples by 1 code (compiled arithmetic, not an out-of-range
+  access: every RGB-path shader and `forward_yuv` give identical output unchecked); the search alone
+  16.9 against 16.5, identical. A few per cent, so left as a measuring switch.
+- **Where a 4K tile's time goes now** (`GIGDENOISE_DBG`, 24 kept frames of 1920 columns): upload
+  64 ms (137-268 ms for the first tile of each call, when the encoder starts on the previous call's
+  frames), search to end 500 ms, copy back 44-117 ms. The GPU mostly waits during the upload, so
+  overlapping it (the next tile's frames written while this one computes, or the reader feeding the
+  GPU directly) is the next step, worth an estimated 5-15 %.
+
+### Colour shift in the clip tool's ProRes and DNxHR files (found and fixed 2026-12-02)
+
+The user saw skin go slightly towards magenta in Resolve against the camera file. The GPU output
+was right (mean Y, Cb, Cr within 0.3 codes of the camera's in every brightness band), but the
+encoder's ffmpeg was told the frames were legal range without their matrix, and its output was
+tagged BT.709, so ffmpeg converted them from BT.601 to BT.709 before encoding: Y down 2.5-3.9
+codes and Cb up 1-2.2 in mid-tones, more in warm areas. Every file made with the tool's denoising
+since it was written (2026-12-01) has it; `--no-denoise` files don't. The input now says BT.709 too,
+and `tests/test_denoise_clip.py` checks each editing codec's decoded mean against the raw output
+(within 0.1 code now; the old tool fails it). The earlier ProRes PSNR figures (56.5 dB for LT)
+include this shift, so the true figures are higher (58.8 dB for LT on 5 s of this gig).

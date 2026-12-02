@@ -22,7 +22,7 @@ from lab import denoisers  # noqa: E402
 
 W, H, N = 1920, 1080, 72
 with tempfile.TemporaryDirectory() as d:
-    d = Path(d)
+    d = d_ = Path(d)
     src = d / "clip.mp4"
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
                     f"testsrc2=size={W}x{H}:rate=24000/1001,noise=alls=12:allf=t+u",
@@ -60,4 +60,18 @@ with tempfile.TemporaryDirectory() as d:
         d = np.abs(ref.astype(np.int32) - pack(y, u, v).astype(np.int32))
         print(f"GPU vs CPU Y'CbCr conversions, {label}: largest difference {d.max()} codes, {np.mean(d > 0) * 100:.3f} % of samples differ")
     assert d.max() <= 1, "the GPU's Y'CbCr conversions differ from the CPU's"
+
+    # 3. The editing codecs keep the colour: each tagged output, decoded, has the same mean Y, Cb and
+    #    Cr as the raw output within half a code. (Tagging the output BT.709 without saying the input
+    #    was BT.709 made ffmpeg convert from BT.601: skin went towards magenta, Y down 3-5 codes.)
+    for codec in ("prores-fast", "prores-lt", "dnxhr"):
+        out = d_ / f"clip_{codec}"
+        subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), str(src), "--out", str(out), "--codec", codec],
+                       check=True, capture_output=True)
+        dec = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-i", str(out / "clip_dn.mov"), "-map", "0:v", "-f", "rawvideo",
+                                            "-pix_fmt", "yuv422p10le", "-"], capture_output=True, check=True).stdout, "<u2")
+        a, b = got.reshape(N, -1).astype(np.float64), dec.reshape(N, -1).astype(np.float64)
+        means = [float(np.mean(b[:, s] - a[:, s])) for s in (slice(0, ny), slice(ny, ny + nc), slice(ny + nc, None))]
+        print(f"{codec}: mean shift Y {means[0]:+.2f}, Cb {means[1]:+.2f}, Cr {means[2]:+.2f} codes")
+        assert max(map(abs, means)) < 0.5, f"{codec} shifts the colour"
     print("OK")

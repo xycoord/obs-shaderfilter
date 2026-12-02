@@ -270,8 +270,11 @@ impl Gpu {
                 }
                 Err(_) => desc,
             };
-            // GIGDENOISE_UNCHECKED=1: compile without wgpu's per-access bounds checks (measuring only).
-            let module = if std::env::var_os("GIGDENOISE_UNCHECKED").is_some() {
+            // GIGDENOISE_UNCHECKED=1: compile without wgpu's per-access bounds checks (measuring only);
+            // a comma-separated list of shader names limits it to those.
+            let unchecked = std::env::var("GIGDENOISE_UNCHECKED")
+                .map(|v| v == "1" || v.split(',').any(|s| s == name)).unwrap_or(false);
+            let module = if unchecked {
                 unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
             } else {
                 device.create_shader_module(desc)
