@@ -248,6 +248,7 @@ impl Gpu {
             // RTX 2070 SUPER a one-tile 4K chunk's averaging took 271 ms row by row, 182 in strips of
             // 32 (12: 205, 16: 192, 24: 186, 64: 194), same output. Untried elsewhere.
             // GIGDENOISE_STRIP overrides (0 = row by row).
+            let no_seen = std::env::var("GIGDENOISE_SEEN").map(|v| v == "0").unwrap_or(metal || nv);
             let strip: u32 = std::env::var("GIGDENOISE_STRIP").ok().and_then(|v| v.parse().ok()).unwrap_or(if nv { 32 } else { 0 });
             let desc = wgpu::ShaderModuleDescriptor {
                 label: Some(name),
@@ -263,9 +264,12 @@ impl Gpu {
                     // On Metal the search skips its tried-vector list (a dynamically indexed private
                     // array, slow there) and, with float SADs, the one-pass neighbour sums: search
                     // 27 % faster on an M1 Pro, identical output (re-scoring a vector can't change
-                    // the best).
-                    .replace("const NSEEN: u32 = 16u;", if metal { "const NSEEN: u32 = 0u;" } else { "const NSEEN: u32 = 16u;" })
-                    .replace("var<private> seen: array<vec2<i32>, 16>;", if metal { "var<private> seen: array<vec2<i32>, 1>;" } else { "var<private> seen: array<vec2<i32>, 16>;" })
+                    // the best). On Nvidia too since the one-pass neighbour and diagonal sums, which
+                    // score every candidate anyway (council, 2026-12-02): a real 4K chunk's
+                    // full-resolution search 363 -> 277 ms, coarser levels 73 -> 30, same output.
+                    // GIGDENOISE_SEEN=0/1 overrides.
+                    .replace("const NSEEN: u32 = 16u;", if no_seen { "const NSEEN: u32 = 0u;" } else { "const NSEEN: u32 = 16u;" })
+                    .replace("var<private> seen: array<vec2<i32>, 16>;", if no_seen { "var<private> seen: array<vec2<i32>, 1>;" } else { "var<private> seen: array<vec2<i32>, 16>;" })
                     .replace("const NBR8: bool = true;", if metal && !search_int { "const NBR8: bool = false;" } else { "const NBR8: bool = true;" })
                     // The 16x16 polish's one-pass diagonals were 4 % slower on an M1 Pro (see search.wgsl)
                     .replace("const DIAG16: bool = true;", if info.backend == wgpu::Backend::Metal { "const DIAG16: bool = false;" } else { "const DIAG16: bool = true;" })

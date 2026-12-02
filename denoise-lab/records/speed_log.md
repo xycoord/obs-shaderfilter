@@ -922,3 +922,13 @@ Now: 4K about 23.6 fps in the tool (real time is 23.976). Separately, the tool's
 (intermittent: "ffmpeg encode failed after 2 frames", encoder exit code 0) happened twice in this
 round and not in 24 runs straight after; the tool now reports the exception that writing to the
 encoder raised, to find it next time.
+
+### No tried-vector list in the search on Nvidia either (2026-12-02, council: Gemini)
+
+The search kept a 16-entry list of vectors already scored, a private array indexed at run time
+(local memory on Nvidia). Since the one-pass neighbour and diagonal sums score every candidate
+anyway, it saved little; without it (`NSEEN` 0, as on Metal) a real 4K chunk's full-resolution
+search took 363 -> 277 ms and the coarser levels 73 -> 30, identical output (re-scoring a vector
+can't beat the best, so nothing changes). Clip tool, 20 s of 4K: 27.0-27.1 fps, against 23.5 with
+`GIGDENOISE_SEEN=1`. `climb.py`: 1080p 0.0047 s/MP (103 fps), 4K 0.0055 (21.9 fps). Gemini's other
+half, whole-number sums inside nbr8/diag4, made no difference (363.3 against 363.0 ms).
