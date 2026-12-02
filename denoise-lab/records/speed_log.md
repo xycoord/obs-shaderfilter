@@ -1011,7 +1011,7 @@ is small (2-6 % of a call), so this is a quality choice (favour the zero vector 
 cameras) rather than a speed-up; left off, for the user to decide. Requiring the coarse level's
 vector to be zero too keeps scene A but loses both the speed and the gain.
 
-### Far references predicted from near ones ("chained" search, council: Opus) (2026-12-02, RTX 2070 SUPER)
+### Far references predicted from near ones ("chained" search, council: Opus, Fable, Gemini) (2026-12-02, RTX 2070 SUPER)
 
 Switch `GIGDENOISE_CHAIN=1` (off by default; off is bit-identical). Only the nearest pairs (one frame
 apart) go through the coarse levels. Each farther pair (d frames apart) skips them and is searched at
@@ -1039,7 +1039,7 @@ A real 4K call (36 frames in, 24 kept, planar input; the clip tool's v210 and ca
 the transfers): search 304 ms (full resolution 275), averaging 182, upload 113, readback 87,
 output conversion 54, input conversion 32, blurs 30, pyramid and packing 11.
 
-Upper bounds for two council ideas (Opus, Fable), timed with a throwaway averaging shader that reads
+Upper bounds for two council ideas (half-width chroma: Opus, Fable; 16-bit planes: Gemini), timed with a throwaway averaging shader that reads
 the planes as if they took half the bytes (wrong output, timing only):
 
 | | averaging, real 4K call |
@@ -1055,7 +1055,7 @@ curve, so they aren't the camera's half-width Cb/Cr). 16-bit planes could save a
 would change. Neither built on this PC; 16-bit planes may still be worth it on the Mac, where they'd
 also halve the frame store in shared memory.
 
-**Output conversion shared** (council: Fable; kept): each thread writes four pixels but converts six
+**Output conversion shared** (council: Opus, Fable; kept): each thread writes four pixels but converts six
 (one each side for the chroma filter); the 34 pixels a workgroup row needs are now converted once
 into workgroup memory. 54 -> 48 ms a call, identical output (it's memory-bound: the conversion's
 reads of the averaged planes stay).
