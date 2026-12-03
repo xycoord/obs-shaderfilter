@@ -433,7 +433,7 @@ def _gpu_mem_mb(adapter, discrete_bytes=0, free_bytes=0):
 
 
 def gpu_blend(frames, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-              energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, clog3_io=False, keep=None, out=None):
+              energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, clog3_io=False, keep=None, out=None, polish=True):
     """Round 5 on the GPU (wgpu compute shaders); same parameters as rust_blend.
 
     The clip is processed in overlapping pieces that fit in GPU memory: windows of frames (with
@@ -456,7 +456,7 @@ def gpu_blend(frames, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_h
     if out is None:
         out = np.empty_like(frames)
     gigdenoise_gpu.denoise_tiles(frames, out, tiles, *_gpu_tables(), **_gpu_params(
-        tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range),
+        tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, polish),
         **({"clog3_io": True} if clog3_io else {}))
     return out
 
@@ -506,14 +506,15 @@ def _gpu_tables():
             np.array([t[0] for t in inv], np.float32), np.array([t[1] for t in inv], np.float32))
 
 
-def _gpu_params(tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range):
+def _gpu_params(tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, polish=True):
     unit = 64 * 255.0 / VST_SCALE
     return dict(tr=tr, light_tr=light_tr, th_y=thsad / unit, th_c=thsadc / unit, tex_lo=tex_lo, tex_hi=tex_hi,
-                hp_sigma=hp_sigma, energy_sigma=energy_sigma, search_range=search_range)
+                hp_sigma=hp_sigma, energy_sigma=energy_sigma, search_range=search_range, polish=polish)
 
 
 def gpu_blend_yuv(y, u, v, full_range, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_hi=1.0,
-                  hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None, carry=None):
+                  hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None, carry=None,
+                  polish=True):
     """gpu_blend on camera files' own samples: 10-bit 4:2:2 Y'CbCr in u16, y [T][H][W] and u, v
     [T][H][W/2] (full_range: 0..1023, else legal range), C-Log3 / Cinema Gamut. Returns legal-range
     (oy, ou, ov) of the same shapes, ready for an editing codec; or writes into out=(oy, ou, ov).
@@ -531,7 +532,7 @@ def gpu_blend_yuv(y, u, v, full_range, tr=6, light_tr=2, thsad=300, thsadc=450, 
         out = (np.empty_like(y), np.empty_like(u), np.empty_like(v))
     out_first = keep[0] if keep is not None and out[0].shape[0] < t_len else 0
     gigdenoise_gpu.denoise_tiles_yuv(y, u, v, *out, tiles, *_gpu_tables(), **_gpu_params(
-        tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range),
+        tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, polish),
         clog3_io=True, full_range=bool(full_range), out_first=out_first, carry=carry)
     return out
 
@@ -542,7 +543,8 @@ def v210_row_words(w):
 
 
 def gpu_blend_v210(frames, width, full_range, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_hi=1.0,
-                   hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None, carry=None):
+                   hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None, carry=None,
+                  polish=True):
     """gpu_blend_yuv with v210 input, as ffmpeg's v210 encoder writes it: frames is uint32
     [T][H][v210_row_words(width)]. A third fewer bytes than the planes; the same output. (ffmpeg's
     v210 keeps samples within 4..1019; camera C-Log3 stays well inside that.)"""
@@ -554,7 +556,7 @@ def gpu_blend_v210(frames, width, full_range, tr=6, light_tr=2, thsad=300, thsad
         out = (np.empty((t_len, h, w), np.uint16), np.empty((t_len, h, w // 2), np.uint16), np.empty((t_len, h, w // 2), np.uint16))
     out_first = keep[0] if keep is not None and out[0].shape[0] < t_len else 0
     gigdenoise_gpu.denoise_tiles_v210(frames, w, *out, tiles, *_gpu_tables(), **_gpu_params(
-        tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range),
+        tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, polish),
         clog3_io=True, full_range=bool(full_range), out_first=out_first, carry=carry)
     return out
 

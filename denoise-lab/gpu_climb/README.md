@@ -216,6 +216,17 @@ after the M1 Pro's" on). What touches Metal, and what to check there:
   then double-click `denoise_clip.command` once to check it opens and finds ffmpeg; if macOS says
   it can't be opened, right-click > Open once, or `chmod +x denoise_clip.command`.
 
+## From the M1 Pro (2026-12-03): presets that trade denoising for speed (Logan's idea)
+
+`denoise_clip.py --preset full|fast|medium|light`, from a climb on the Mac (speed log, "Less
+denoising for more speed"). The motion search needs less effort than it was given: 2 diamond steps
+and no final diagonal check (`search_range=2, polish=False`; `polish` is new, a parameter through
+`gpu_blend*` and search.wgsl's P.pad4 bit 2) keep the noise removal within 0.1 dB and the quality
+guard within its limits, for half the search time; medium and light also average 4 and 3 frames
+each side. Mac 4K clip tool: 13 / 16 / 22 / 26 fps. Default unchanged. **On the PC:** pull, rebuild
+(the `polish` parameter changes the crate's signatures), run the test (it now also checks
+`--preset medium`), and time the presets on real 4K.
+
 ## Latest from the RTX 2070 SUPER session (2026-12-01): read this first on the Mac
 
 The user's goal has moved from benchmark speed to using the denoiser on real projects. A summary

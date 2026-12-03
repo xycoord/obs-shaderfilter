@@ -43,6 +43,19 @@ window it opens and press Return. Results go next to each clip as `<name>_dn.mov
 `--out FOLDER`, `--codec prores-fast|prores-lt|prores|prores-hq|dnxhr`, and `--start`/`--seconds`
 to try a short stretch first.
 
+For less noisy footage, or when time matters more than the last bit of noise, `--preset` trades
+some denoising for speed (measured on an M1 Pro on real 4K, 2026-12-03; `records/speed_log.md`):
+
+| `--preset` | what changes | 4K on the M1 Pro | noise removed |
+|---|---|---|---|
+| `full` (default) | nothing | about 13 fps | as tuned |
+| `fast` | a quicker motion search, same frames averaged | about 16 fps | within 0.1 dB of full |
+| `medium` | also 4 frames each side instead of 6 | about 22 fps | about 0.8 dB less |
+| `light` | also 3 frames each side | about 26 fps, faster than real time | about 1.5 dB less |
+
+The lighter presets leave a little more grain in flat areas; none showed smearing or ghosting on
+moving detail. The preset is recorded in each file's comment tag.
+
 What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 28 frames a second, faster
 than real time (a minute of 23.976 fps footage in under a minute; it was about 13 on 2026-12-01);
 1080p several times faster. At 4K the GPU denoise is the limit: about 90 % of the time is spent in

@@ -33,7 +33,21 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lab import denoisers  # noqa: E402
 
-TR = 6       # gpu_blend's temporal radius: frames of context each side of every output frame
+TR = 6       # gpu_blend's temporal radius: frames of context each side of every output frame (set by --preset)
+
+# Denoising presets (--preset): less denoising for more speed, measured on an M1 Pro on real 4K R50 V
+# footage (records/speed_log.md, 2026-12-03). "full" is the denoiser as tuned. "fast" averages the same
+# 6 frames either side but searches for motion with 2 diamond steps instead of 4 and no final diagonal
+# check: about 25 % less GPU time, noise removal within 0.1 dB, the synthetic quality guard within
+# its limits. "medium" and "light" also average fewer frames (4 and 3 either side): about 40 % and
+# 50 % less GPU time, removing about 0.8 and 1.5 dB less noise.
+PRESETS = {
+    "full": dict(tr=6, search_range=4, polish=True),
+    "fast": dict(tr=6, search_range=2, polish=False),
+    "medium": dict(tr=4, search_range=2, polish=False),
+    "light": dict(tr=3, search_range=2, polish=False),
+}
+PARAMS = {k: v for k, v in PRESETS["full"].items() if k != "tr"}
 
 
 def encoders():
@@ -126,6 +140,7 @@ def stamp(a, segments=None):
         rev = "unknown"
     switches = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("GIGDENOISE_"))
     return (f"gigdenoise denoise_clip {rev}, {time.strftime('%Y-%m-%d')}, {a.codec}"
+            + (f", preset {a.preset}" if getattr(a, "preset", "full") != "full" else "")
             + (f", selects ({len(segments)} ranges)" if segments else "") + (f", {switches}" if switches else ""))
 
 
@@ -482,13 +497,16 @@ def denoise(src, dst, info, a, segments=None):
                 keep = (done - first_in, end - first_in)
                 if v210:
                     denoisers.gpu_blend_v210(ins[bi][0][i0:2 * TR + n], w, info["range"] == "pc", keep=keep,
-                                             out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]), carry=stream_carry(carry))
+                                             out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]), carry=stream_carry(carry),
+                                             tr=TR, **PARAMS)
                 elif yuv:
                     yi, ui, vi = (arr[i0:2 * TR + n] for arr in ins[bi])
                     denoisers.gpu_blend_yuv(yi, ui, vi, info["range"] == "pc", keep=keep,
-                                            out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]), carry=stream_carry(carry))
+                                            out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]), carry=stream_carry(carry),
+                                            tr=TR, **PARAMS)
                 else:
-                    denoisers.gpu_blend(ins[bi][0][i0:2 * TR + n], clog3_io=True, keep=keep, out=outs[ob][0][:m])
+                    denoisers.gpu_blend(ins[bi][0][i0:2 * TR + n], clog3_io=True, keep=keep, out=outs[ob][0][:m],
+                                        tr=TR, **PARAMS)
                 c4 = time.time()
                 to_write.put(("frames", ob, done - first_in, end - first_in))
                 ob_[0] ^= 1
@@ -568,7 +586,13 @@ def main():
                                   "EDL), each clip written full length with the rest black, under its own name, into "
                                   "--out (default: a denoised folder next to the clips), ready to relink")
     ap.add_argument("--handles", type=float, default=2.0, help="with --edl, seconds kept either side of each shot (2)")
+    ap.add_argument("--preset", choices=list(PRESETS), default="full",
+                    help="less denoising for more speed: full (default), fast (same strength, quicker motion search; "
+                         "about 1.3x), medium (about 1.7x, a little more noise left), light (about 2x, more noise left)")
     a = ap.parse_args()
+    global TR, PARAMS
+    TR = PRESETS[a.preset]["tr"]
+    PARAMS = {k: v for k, v in PRESETS[a.preset].items() if k != "tr"}
     # An EDL among the inputs means --edl, so dragging a gig folder and an EDL onto the launcher
     # (denoise_clip.bat, denoise_clip.command) denoises just the edit's selects.
     edls = [p for p in a.inputs if p.lower().endswith(".edl")]

@@ -42,8 +42,8 @@ with tempfile.TemporaryDirectory() as d:
     #    whole clip: must be identical. The tool reads ffmpeg's v210, which keeps samples within
     #    4..1019 (this clip's saturated synthetic colours go outside; camera C-Log3 doesn't), so its
     #    reference is the planes clipped the same way; with GIGDENOISE_V210=0 it reads the planes.
-    def check(label, got, Y, U, V):
-        want = pack(*denoisers.gpu_blend_yuv(Y, U, V, True))
+    def check(label, got, Y, U, V, **params):
+        want = pack(*denoisers.gpu_blend_yuv(Y, U, V, True, **params))
         assert got.size == want.size, f"{label}: frame count: got {got.size / (ny + 2 * nc)}, want {N}"
         diff = np.abs(got.astype(np.int32) - want.astype(np.int32)).reshape(N, -1).max(1)
         bad = np.nonzero(diff)[0]
@@ -57,6 +57,14 @@ with tempfile.TemporaryDirectory() as d:
     assert r.returncode == 0, r.stderr[-4000:]
     got_planes = np.fromfile(d / "planes" / "clip_dn.yuv", "<u2")
     check("planar input", got_planes, Y, U, V)
+    # A lighter preset (fewer frames of context, lighter motion search) chunks the same way.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("denoise_clip", LAB / "denoise_clip.py")
+    dc = importlib.util.module_from_spec(spec); spec.loader.exec_module(dc)
+    r = subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), str(src), "--out", str(d / "medium"), "--codec", "raw",
+                        "--preset", "medium"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-4000:]
+    check("--preset medium", np.fromfile(d / "medium" / "clip_dn.yuv", "<u2"), cl(Y), cl(U), cl(V), **dc.PRESETS["medium"])
 
     # 2. The GPU's Y'CbCr conversions against the CPU ones (float RGB through gpu_blend), with the
     #    averaging switched off (thresholds near 0): the same maths, so they must agree. With it on,

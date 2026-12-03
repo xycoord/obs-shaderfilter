@@ -764,7 +764,7 @@ pub fn run(
     fwd_tab: &[f32], fwd_lo: f32, fwd_step: f32, mat: &[f32], imat: &[f32],
     inv_tab: &[f32], inv_lo: [f32; 3], inv_step: [f32; 3],
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32,
-    hp_sigma: f32, energy_sigma: f32, range: u32, clog3_io: bool,
+    hp_sigma: f32, energy_sigma: f32, range: u32, polish: bool, clog3_io: bool,
 ) {
     let t_start = std::time::Instant::now();
     let yuv = matches!(io, Io::Yuv { .. });
@@ -963,6 +963,7 @@ pub fn run(
         let (bvx, bvy, bsad) = (gpu.empty(n), gpu.empty(n), gpu.empty(n));
         let mut p = base;
         p.wl = wl; p.hl = hl; p.nbxl = nbxl; p.nbyl = nbyl; p.bsl = bsl; p.offl = offl;
+        p.pad4 = if polish { 0 } else { 2 };   // search.wgsl: bit 2 skips the diagonal check
         let dummy = gpu.empty(1);
         let (cvx, cvy) = match &coarse {
             Some((nx, ny, cx, cy)) => {
@@ -978,7 +979,7 @@ pub fn run(
                 if gn == 0 { continue; }
                 let mut q = p;
                 q.pad3 = g0; q.npairs = g0 + gn;
-                if gi > 0 { q.has_coarse = 0; q.pad4 = 1; }
+                if gi > 0 { q.has_coarse = 0; q.pad4 |= 1; }
                 gpu.dispatch(&mut enc, "search", &q, &[lum, &b_pairs, cvx, cvy, &bvx, &bvy, &bsad, lum], nbxl, nbyl, gn);
             }
         } else {
@@ -1432,7 +1433,7 @@ fn rgb_to_yuv422(py: Python<'_>, rgb: PyReadonlyArray4<'_, f32>, mut y: PyReadwr
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (frames, out, tiles, fwd_tables, fwd_lo, fwd_step, matrix, inv_matrix, inv_tables, inv_lo, inv_step,
                     tr=6, light_tr=2, th_y=2.39, th_c=3.58, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-                    energy_sigma=3.0, search_range=4, clog3_io=false))]
+                    energy_sigma=3.0, search_range=4, polish=true, clog3_io=false))]
 #[allow(non_snake_case)]
 fn denoise_tiles<'py>(
     py: Python<'py>, frames: PyReadonlyArray4<'py, f32>, mut out: PyReadwriteArray4<'py, f32>, tiles: Vec<[usize; 12]>,
@@ -1440,7 +1441,7 @@ fn denoise_tiles<'py>(
     fwd_lo: f32, fwd_step: f32, matrix: PyReadonlyArray2<'py, f32>, inv_matrix: PyReadonlyArray2<'py, f32>,
     inv_tables: PyReadonlyArray2<'py, f32>, inv_lo: PyReadonlyArray1<'py, f32>, inv_step: PyReadonlyArray1<'py, f32>,
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
-    energy_sigma: f32, search_range: u32, clog3_io: bool,
+    energy_sigma: f32, search_range: u32, polish: bool, clog3_io: bool,
 ) -> PyResult<()> {
     let fr = frames.as_array();
     let mut ov = out.as_array_mut();
@@ -1483,7 +1484,7 @@ fn denoise_tiles<'py>(
             let tr0 = std::time::Instant::now();
             let io = Io::Rgb { input: fr.slice(s![S..E, Y0..Y1, X0..X1, ..]), out: &mut o, in_whole: in_whole.as_ref(), out_whole: out_whole.as_ref() };
             run(gpu, io, (s0 - S, y0 - Y0, x0 - X0), None, &ft, fwd_lo, fwd_step, &m, &mi, &it, il, is, tr, light_tr,
-                th_y, th_c, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, clog3_io);
+                th_y, th_c, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, polish, clog3_io);
             if std::env::var_os("GIGDENOISE_DBG").is_some() { eprintln!("run() call incl. freeing {:.0} ms", tr0.elapsed().as_secs_f64() * 1e3); }
         }
         // Release the imported memory before returning, while frames and out are still alive.
@@ -1527,7 +1528,7 @@ fn tiles_yuv(
     py: Python<'_>, name: &str, src: YuvSrc<'_>, mut oya: ArrayViewMut3<u16>, mut oua: ArrayViewMut3<u16>, mut ova: ArrayViewMut3<u16>,
     tiles: Vec<[usize; 12]>, ft: Vec<f32>, fwd_lo: f32, fwd_step: f32, m: Vec<f32>, mi: Vec<f32>, it: Vec<f32>,
     il: [f32; 3], is: [f32; 3], tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
-    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool, out_first: usize, carry: Option<usize>,
+    energy_sigma: f32, search_range: u32, polish: bool, clog3_io: bool, full_range: bool, out_first: usize, carry: Option<usize>,
 ) -> PyResult<()> {
     let (t_len, h, w) = src.dim();
     let err = |m: &str| Err(pyo3::exceptions::PyValueError::new_err(format!("{name}: {m}")));
@@ -1561,7 +1562,7 @@ fn tiles_yuv(
                 ov: ova.slice_mut(s![s0 - out_first..e0 - out_first, y0..y1, x0 / 2..x1 / 2]), full_range,
             };
             run(gpu, io, (s0 - S, y0 - Y0, x0 - X0), stream, &ft, fwd_lo, fwd_step, &m, &mi, &it, il, is, tr, light_tr,
-                th_y, th_c, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, clog3_io);
+                th_y, th_c, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, polish, clog3_io);
         }
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         Ok(())
@@ -1583,7 +1584,7 @@ fn vec_of<D: numpy::ndarray::Dimension>(a: &numpy::PyReadonlyArray<'_, f32, D>) 
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (y, u, v, oy, ou, ov, tiles, fwd_tables, fwd_lo, fwd_step, matrix, inv_matrix, inv_tables, inv_lo, inv_step,
                     tr=6, light_tr=2, th_y=2.39, th_c=3.58, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-                    energy_sigma=3.0, search_range=4, clog3_io=false, full_range=false, out_first=0, carry=None))]
+                    energy_sigma=3.0, search_range=4, polish=true, clog3_io=false, full_range=false, out_first=0, carry=None))]
 fn denoise_tiles_yuv<'py>(
     py: Python<'py>, y: PyReadonlyArray3<'py, u16>, u: PyReadonlyArray3<'py, u16>, v: PyReadonlyArray3<'py, u16>,
     mut oy: PyReadwriteArray3<'py, u16>, mut ou: PyReadwriteArray3<'py, u16>, mut ov: PyReadwriteArray3<'py, u16>,
@@ -1591,7 +1592,7 @@ fn denoise_tiles_yuv<'py>(
     fwd_lo: f32, fwd_step: f32, matrix: PyReadonlyArray2<'py, f32>, inv_matrix: PyReadonlyArray2<'py, f32>,
     inv_tables: PyReadonlyArray2<'py, f32>, inv_lo: PyReadonlyArray1<'py, f32>, inv_step: PyReadonlyArray1<'py, f32>,
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
-    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool, out_first: usize, carry: Option<usize>,
+    energy_sigma: f32, search_range: u32, polish: bool, clog3_io: bool, full_range: bool, out_first: usize, carry: Option<usize>,
 ) -> PyResult<()> {
     let (ya, ua, va) = (y.as_array(), u.as_array(), v.as_array());
     let (t_len, h, w) = ya.dim();
@@ -1602,7 +1603,7 @@ fn denoise_tiles_yuv<'py>(
     tiles_yuv(py, "denoise_tiles_yuv", YuvSrc::Planar(ya, ua, va), oy.as_array_mut(), ou.as_array_mut(), ov.as_array_mut(),
         tiles, vec_of(&fwd_tables), fwd_lo, fwd_step, vec_of(&matrix), vec_of(&inv_matrix), vec_of(&inv_tables),
         [il[0], il[1], il[2]], [is[0], is[1], is[2]], tr, light_tr, th_y, th_c, tex_lo, tex_hi, hp_sigma,
-        energy_sigma, search_range, clog3_io, full_range, out_first, carry)
+        energy_sigma, search_range, polish, clog3_io, full_range, out_first, carry)
 }
 
 /// denoise_tiles_yuv with v210 input: frames [T][H][row words] as ffmpeg's v210 encoder writes
@@ -1612,7 +1613,7 @@ fn denoise_tiles_yuv<'py>(
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (frames, width, oy, ou, ov, tiles, fwd_tables, fwd_lo, fwd_step, matrix, inv_matrix, inv_tables, inv_lo, inv_step,
                     tr=6, light_tr=2, th_y=2.39, th_c=3.58, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-                    energy_sigma=3.0, search_range=4, clog3_io=false, full_range=false, out_first=0, carry=None))]
+                    energy_sigma=3.0, search_range=4, polish=true, clog3_io=false, full_range=false, out_first=0, carry=None))]
 fn denoise_tiles_v210<'py>(
     py: Python<'py>, frames: PyReadonlyArray3<'py, u32>, width: usize,
     mut oy: PyReadwriteArray3<'py, u16>, mut ou: PyReadwriteArray3<'py, u16>, mut ov: PyReadwriteArray3<'py, u16>,
@@ -1620,7 +1621,7 @@ fn denoise_tiles_v210<'py>(
     fwd_lo: f32, fwd_step: f32, matrix: PyReadonlyArray2<'py, f32>, inv_matrix: PyReadonlyArray2<'py, f32>,
     inv_tables: PyReadonlyArray2<'py, f32>, inv_lo: PyReadonlyArray1<'py, f32>, inv_step: PyReadonlyArray1<'py, f32>,
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
-    energy_sigma: f32, search_range: u32, clog3_io: bool, full_range: bool, out_first: usize, carry: Option<usize>,
+    energy_sigma: f32, search_range: u32, polish: bool, clog3_io: bool, full_range: bool, out_first: usize, carry: Option<usize>,
 ) -> PyResult<()> {
     let fa = frames.as_array();
     if fa.dim().2 < 4 * width.div_ceil(6) {
@@ -1630,7 +1631,7 @@ fn denoise_tiles_v210<'py>(
     tiles_yuv(py, "denoise_tiles_v210", YuvSrc::V210(fa, width), oy.as_array_mut(), ou.as_array_mut(), ov.as_array_mut(),
         tiles, vec_of(&fwd_tables), fwd_lo, fwd_step, vec_of(&matrix), vec_of(&inv_matrix), vec_of(&inv_tables),
         [il[0], il[1], il[2]], [is[0], is[1], is[2]], tr, light_tr, th_y, th_c, tex_lo, tex_hi, hp_sigma,
-        energy_sigma, search_range, clog3_io, full_range, out_first, carry)
+        energy_sigma, search_range, polish, clog3_io, full_range, out_first, carry)
 }
 
 #[pymodule]

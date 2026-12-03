@@ -452,7 +452,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
             if (s < best_s) { best_s = s; best = c; }
         }
     }
-    if (P.pad4 == 1u) {
+    if ((P.pad4 & 1u) == 1u) {
         // Seeded from the pair one frame nearer (already searched, this level): its vector for this
         // block, and that vector scaled to this pair's distance.
         let pv = pairs[pi * 3u + 2u];
@@ -493,6 +493,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
         if (!improved) { break; }
     }
     let centre = best;
+    // P.pad4 bit 2 (polish=False, the clip tool's faster presets): no final check of the four
+    // diagonal neighbours.
+    if ((P.pad4 & 2u) != 0u) {
+        let o = pi * P.nbxl * P.nbyl + by * P.nbxl + bx;
+        vx[o] = best.x; vy[o] = best.y; sad_out[o] = best_s;
+        return;
+    }
     if (!NBR_DIAG) {
         nb_ok = NBR8 && DIAG16 && nbr_fast(ox, oy, centre);
         if (nb_ok) { nb.b = diag4(cur, rf, ox, oy, centre); }

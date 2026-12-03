@@ -1136,3 +1136,60 @@ piece, and with one piece the frame ring (kept frames carried on the GPU between
 
 On by default with Metal's planes; `GIGDENOISE_HALF=0` keeps f32. Untried elsewhere (the PC's
 separate planes are f32; its bound was 4 % of a call).
+
+### Less denoising for more speed: presets (2026-12-03, M1 Pro; Logan's suggestion)
+
+Goal (the user's): map the speed / quality trade-off and give the clip tool a few presets, changing
+only settings and search effort, with the full denoiser kept as the default.
+
+Measure, frozen for the climb: one real 4K call with 12 kept frames and the setting's own context
+frames, on two windows of a real R50 V clip (60 s and 200 s in), against the full-strength output:
+GPU ms per output frame; the luma noise left in flat areas (Immerkaer's estimate on the weakest 30 %
+of the reference's fine structure; reported as noise reduction in dB against the input); PSNR
+against the full-strength output, overall and where the picture moves. Plus `quality.py --vs full2`
+(the three synthetic scenes, PSNR against the clean picture). Unchanged baseline twice: identical
+quality figures, speed within about 4 %. Full strength removes 13.2 and 12.1 dB of the flat-area
+noise on the two windows. Stage times with `GIGDENOISE_PROFILE` (which adds about 10 %), 3 rounds of
+3 calls alternated:
+
+| setting | ms/frame | search | averaging | real noise removed (60 s / 200 s) | synthetic A / B / C vs full |
+|---|---|---|---|---|---|
+| full: 6 frames each side, search_range 4, diagonal check | 90 | 44 | 17 | 13.19 / 12.09 dB | 0 |
+| search_range 2 | 78 | 31 | 17 | 13.14 / 12.07 | +0.03 / 0.0 / -0.00 |
+| search_range 1 | 72 | 24 | 16 | 13.13 / 12.08 | +0.06 / -0.00 / **-0.60** |
+| search_range 2, no diagonal check (**fast**) | 67-69 | 21.5 | 16.3 | 13.07 / 12.01 | +0.19 / -0.00 / -0.01 |
+| + far pairs one diamond step (`FAR_RANGE=1`) | 61 | 16 | 16 | 13.03 / 12.03 | +0.02 / -0.02 / **-0.27** |
+| fast, 5 frames each side | 58-60 | 18 | 14 | 12.81 / 11.67 | -0.12 / -0.06 / -0.01 |
+| fast, 4 frames each side (**medium**) | 51-53 | 14 | 11.6 | 12.43 / 11.14 | -0.60 / -0.14 / -0.02 |
+| fast, 3 frames each side (**light**) | 44-46 | 10.5 | 9.6 | 11.86 / 10.42 | -1.37 / -0.28 / -0.02 |
+| 4 frames each side, full search | 74 | 29 | 12 | 12.51 / 11.20 | -0.74 / -0.14 / -0.01 |
+
+- The number of frames averaged is the strength dial: each frame fewer each side costs about
+  0.3-0.6 dB of real noise removal and saves about 12 % of the time. The synthetic slow pan (A)
+  loses most, since its matches are perfect; real footage loses less.
+- The motion search does more than it needs to on this footage: 2 diamond steps and no final
+  diagonal check find matches as good for the averaging (real noise removal within 0.1 dB, the
+  uneven-motion scene C within 0.01 dB), in half the search time. One step everywhere, or one step
+  for the farther frames (which start from the nearer frame's vector), loses on scene C (0.6 and
+  0.27 dB) and gains little more, so neither is used.
+- Close-ups of the most-changed places against full strength (input | full | setting | difference
+  x8) show no smearing or ghosting for any preset, only a little more grain in flat areas for
+  medium and light.
+
+Built: `polish=False` (a parameter through gpu_blend*, search.wgsl P.pad4 bit 2) skips the diagonal
+check, and `denoise_clip.py --preset full|fast|medium|light` (full: today's; fast: 6 frames, range
+2, no diagonal; medium: 4 frames; light: 3 frames, both with fast's search). The default output is
+unchanged (identical `quality.py`, real-footage output and clip test), and the test now also checks
+`--preset medium` chunked against a whole-clip run with the same settings (identical).
+
+Clip tool, 20 s of real 4K, two runs each alternated:
+
+| preset | fps | peak memory |
+|---|---|---|
+| full | 12.7, 13.0 | 5.3 GB |
+| fast | 15.6, 16.7 | 5.3-5.5 GB |
+| medium | 22.1, 22.8 | 4.6 GB |
+| light | 25.7, 25.7 | 4.3 GB (faster than real time) |
+
+Not measured on the PC. The presets use only existing settings plus `polish`, so they should work
+there; the gains will differ (the search is a smaller share of the PC's time).
