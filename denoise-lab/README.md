@@ -56,6 +56,15 @@ some denoising for speed (measured on an M1 Pro on real 4K, 2026-12-03; `records
 The lighter presets leave a little more grain in flat areas; none showed smearing or ghosting on
 moving detail. The preset is recorded in each file's comment tag.
 
+`--preset auto` measures each clip's noise first (about 10 s a clip at 4K) and picks for it. Gigs
+differ: across 16 R50 V clips from different gigs the shadows' noise ranged from about 0.65x to 1.7x
+what the denoiser was tuned on. A clip at 0.75x or below gets `light`, up to 0.9x `medium`, otherwise
+`fast`, so cleaner footage is denoised faster while ending up no grainier than a typical clip at full
+strength; on a noisier clip the averaging's thresholds also rise with its noise (up to 2x). The
+measured level and the choice are printed and recorded in the comment tag, e.g. `preset auto (noise
+0.66x, light)`. `--noise 1.3` gives the level instead of measuring it. A clip with too little dark
+background to measure gets `fast`.
+
 What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 28 frames a second, faster
 than real time (a minute of 23.976 fps footage in under a minute; it was about 13 on 2026-12-01);
 1080p several times faster. At 4K the GPU denoise is the limit: about 90 % of the time is spent in

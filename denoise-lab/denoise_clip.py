@@ -49,6 +49,38 @@ PRESETS = {
 }
 PARAMS = {k: v for k, v in PRESETS["full"].items() if k != "tr"}
 
+# --preset auto: measure each clip's noise (lab/clip_noise.py: its shadow noise relative to the noise
+# model the denoiser was tuned on; about 10 s a clip at 4K) and pick the strength from it. Across 16
+# R50 V gig clips it ranged from 0.65 to 1.7. A clip at or below 0.75 gets light, up to 0.9 medium, and
+# otherwise fast: on real 4K windows, light on a 0.65 clip leaves less grain in flat areas than full
+# strength does on a clip at the model's level (0.40-0.42 against 0.46 codes). Above 1 the averaging's
+# thresholds also rise with the noise (thsad, thsadc by the factor, the texture mask's by its square),
+# up to 2x: the same thresholds in units of this clip's noise. Below 1 they stay, since lowering them
+# lost 0.1-0.7 dB on the synthetic scenes. Too little shadow to measure: fast, as is.
+AUTO_LEVELS = ((0.75, "light"), (0.9, "medium"))
+AUTO_MAX = 2.0
+
+
+def auto_settings(src, info, a):
+    """(tr, params, note) for --preset auto on this clip."""
+    if a.noise is not None:
+        level, how = a.noise, "given"
+    else:
+        from lab import clip_noise
+        t0 = time.time()
+        level, _ = clip_noise.measure(src, info["duration"], info["range"])
+        how = f"measured in {time.time() - t0:.0f} s"
+    name = "fast" if level is None else next((p for lim, p in AUTO_LEVELS if level <= lim), "fast")
+    preset = PRESETS[name]
+    params = {k: v for k, v in preset.items() if k != "tr"}
+    m = 1.0 if level is None else min(max(level, 1.0), AUTO_MAX)
+    if m > 1.0:
+        params.update(thsad=300 * m, thsadc=450 * m, tex_lo=0.3 * m * m, tex_hi=1.0 * m * m)
+    note = (f"noise {level:.2f}x" if level is not None else "noise not measurable") + f", {name}"
+    print(f"  {'noise level ' + f'{level:.2f}x the model' if level is not None else 'too little shadow to measure the noise'}"
+          f" ({how}): {name}" + (f", thresholds x{m:.2f}" if m > 1 else ""), flush=True)
+    return preset["tr"], params, note
+
 
 def encoders():
     out = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
@@ -102,6 +134,7 @@ def probe(path):
         "frames": int(v["nb_frames"]) if str(v.get("nb_frames", "")).isdigit() else None,
         "timecode": tags.get("timecode"),
         "audio": any(s["codec_type"] == "audio" for s in j["streams"]),
+        "duration": float(j.get("format", {}).get("duration") or 0),
     }
 
 
@@ -141,6 +174,7 @@ def stamp(a, segments=None):
     switches = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("GIGDENOISE_"))
     return (f"gigdenoise denoise_clip {rev}, {time.strftime('%Y-%m-%d')}, {a.codec}"
             + (f", preset {a.preset}" if getattr(a, "preset", "full") != "full" else "")
+            + (f" ({a.auto_note})" if getattr(a, "auto_note", None) else "")
             + (f", selects ({len(segments)} ranges)" if segments else "") + (f", {switches}" if switches else ""))
 
 
@@ -586,13 +620,18 @@ def main():
                                   "EDL), each clip written full length with the rest black, under its own name, into "
                                   "--out (default: a denoised folder next to the clips), ready to relink")
     ap.add_argument("--handles", type=float, default=2.0, help="with --edl, seconds kept either side of each shot (2)")
-    ap.add_argument("--preset", choices=list(PRESETS), default="full",
+    ap.add_argument("--preset", choices=[*PRESETS, "auto"], default="full",
                     help="less denoising for more speed: full (default), fast (same strength, quicker motion search; "
-                         "about 1.3x), medium (about 1.7x, a little more noise left), light (about 2x, more noise left)")
+                         "about 1.3x), medium (about 1.7x, a little more noise left), light (about 2x, more noise left); "
+                         "auto measures each clip's noise and picks fast, medium or light (cleaner clips get lighter, "
+                         "faster denoising; noisier ones stronger thresholds)")
+    ap.add_argument("--noise", type=float, help="with --preset auto, use this noise level (1 = the model's) "
+                                                 "instead of measuring it")
     a = ap.parse_args()
     global TR, PARAMS
-    TR = PRESETS[a.preset]["tr"]
-    PARAMS = {k: v for k, v in PRESETS[a.preset].items() if k != "tr"}
+    if a.preset != "auto":
+        TR = PRESETS[a.preset]["tr"]
+        PARAMS = {k: v for k, v in PRESETS[a.preset].items() if k != "tr"}
     # An EDL among the inputs means --edl, so dragging a gig folder and an EDL onto the launcher
     # (denoise_clip.bat, denoise_clip.command) denoises just the edit's selects.
     edls = [p for p in a.inputs if p.lower().endswith(".edl")]
@@ -648,6 +687,8 @@ def main():
             elif a.no_denoise:
                 convert_only(src, part, info, a)
             else:
+                if a.preset == "auto":
+                    TR, PARAMS, a.auto_note = auto_settings(src, info, a)
                 denoise(src, part, info, a, segments=ranges)
             part.replace(dst)
         finally:

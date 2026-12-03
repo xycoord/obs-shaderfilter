@@ -65,6 +65,14 @@ with tempfile.TemporaryDirectory() as d:
                         "--preset", "medium"], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-4000:]
     check("--preset medium", np.fromfile(d / "medium" / "clip_dn.yuv", "<u2"), cl(Y), cl(U), cl(V), **dc.PRESETS["medium"])
+    # --preset auto with a given noise level above the model's: fast's search and frames, with the
+    # averaging's thresholds raised by the level (its measuring is tests/test_clip_noise.py's).
+    r = subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), str(src), "--out", str(d / "auto"), "--codec", "raw",
+                        "--preset", "auto", "--noise", "1.5"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-4000:]
+    m = 1.5
+    check("--preset auto --noise 1.5", np.fromfile(d / "auto" / "clip_dn.yuv", "<u2"), cl(Y), cl(U), cl(V), **dc.PRESETS["fast"],
+          thsad=300 * m, thsadc=450 * m, tex_lo=0.3 * m * m, tex_hi=1.0 * m * m)
 
     # 2. The GPU's Y'CbCr conversions against the CPU ones (float RGB through gpu_blend), with the
     #    averaging switched off (thresholds near 0): the same maths, so they must agree. With it on,

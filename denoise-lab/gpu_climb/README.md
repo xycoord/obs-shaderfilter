@@ -227,6 +227,19 @@ each side. Mac 4K clip tool: 13 / 16 / 22 / 26 fps. Default unchanged. **On the 
 (the `polish` parameter changes the crate's signatures), run the test (it now also checks
 `--preset medium`), and time the presets on real 4K.
 
+## From the M1 Pro (2026-12-03, later): `--preset auto` and the Mac's chunk size
+
+- `lab/clip_noise.py` measures a clip's shadow noise against the noise model (about 11 s at 4K, on the
+  CPU), and `denoise_clip.py --preset auto` uses it: light at 0.75x or below, medium to 0.9x, fast
+  above, thresholds raised by the level above 1x (at most 2x). Python only, no shader change, so it
+  should behave the same on the PC: after pulling, run `tests/test_clip_noise.py` and
+  `tests/test_denoise_clip.py` (now also checks `--preset auto --noise 1.5`). Survey of 16 gig clips
+  and the reasoning in `records/speed_log.md`, "Each clip's noise level". Also found there: real noise
+  falls with brightness far below the model's (flat above DI 0.12), so midtone/highlight thresholds
+  are 2-5x looser than intended; not changed.
+- The Mac's 12 new frames per chunk was re-measured against 8, 16 and 24: 24 is 20-25 % slower, the
+  others are within noise. `GIGDENOISE_CLIP_K` overrides it for measuring.
+
 ## Latest from the RTX 2070 SUPER session (2026-12-01): read this first on the Mac
 
 The user's goal has moved from benchmark speed to using the denoiser on real projects. A summary

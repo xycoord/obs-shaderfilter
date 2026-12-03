@@ -1213,3 +1213,76 @@ unaffected. The presets' real-footage noise removal, re-measured with the right 
 So each frame fewer each side costs about 0.5-0.8 dB, and the presets' order and the choice of fast's
 search stand. The close-ups above came from the mis-read outputs; side by side on the clip tool's own
 output (20 s, full and light) the presets look as described.
+
+### Mac clip tool: chunk size re-measured (2026-12-03, M1 Pro)
+
+The Mac reads 12 new frames per chunk (24 swapped before the 16-bit planes). Re-measured on 20 s of
+real 4K now that memory use is lower, alternated, `GIGDENOISE_CLIP_K` (a measuring switch):
+
+| new frames per chunk | full, fps | fast, fps | peak memory |
+|---|---|---|---|
+| 8 | 12.5 | 17.1 | 4.4 GB |
+| 12 (as is) | 11.5, 12.4, 11.9 | 17.5, 16.9, 16.6 | 5.3 GB |
+| 16 | 11.8 | 15.8 | 4.4 GB |
+| 24 | 9.6, 9.8 | 12.8, 13.9 | 5.8 GB |
+
+24 is 20-25 % slower (no swapping, so the call itself is slower; a 36-frame call no longer fits the
+planner's one piece, which turns the frame ring off). 8-16 are within the run-to-run spread of 12.
+Kept at 12.
+
+### Each clip's noise level: `--preset auto` (2026-12-03, M1 Pro)
+
+The thresholds are in units of the camera noise of `testset/noise_model.json`, fitted on one
+locked-off clip. `lab/clip_noise.py` estimates a clip's noise relative to it: frames through the
+denoiser's colour and noise-equalising transforms, Immerkaer's estimate on the brightness plane per
+16x16 block, the 10th percentile per brightness band (the flattest blocks), divided by the same on the
+model's own synthetic noise (same grain and colour), over the shadows (DI below 0.14) where the model
+was fitted. 6 frames at 30 % and 70 % of the clip, about 11 s at 4K. On the model's synthetic noise
+scaled 0.6, 1.0 and 1.7 it gives 0.59, 1.00 and 1.71 (`tests/test_clip_noise.py`). Two runs at
+different times of one clip agree within about 10-15 %.
+
+16 R50 V C-Log3 clips, shadows' luma noise against the model: 0.65 (Midnight Rodeo), 0.66 (a
+2025-11-16 gig), 0.68 (Safety Jacket), 0.73 (Fyfe Dangerfield, outdoors), 0.77 (Ann Lui), 0.78 (a
+daytime talk), 0.82 (Chloe Foy), 0.84, 0.86, 0.87, 1.01, 1.03, 1.03, 1.13 (the 2026-11-26 test clip),
+1.70 (Simon Joyner), and 2.39 for a clip flagged limited range (probably another picture profile,
+which the tool doesn't handle). In every clip the measured noise falls with brightness well below the
+model's, which is flat above DI 0.12 (where its fit stops): about 0.6x at DI 0.25 and 0.2-0.3x at 0.5
+for a clip at 1.0x in the shadows (a one-GOP-apart temporal measurement agrees: 0.66 at 0.25). So in
+midtones and highlights the thresholds are 2-5x looser than "the same in noise units" would make them.
+Not changed here; a model fitted over the whole brightness range would need its own quality check.
+
+Matching the thresholds to the noise (thsad, thsadc x level, the texture mask's tex_lo/tex_hi x level
+squared, which is exactly the noise-equalised space rescaled), on the synthetic scenes with the
+model's noise scaled, PSNR:
+
+| scene, noise | thresholds as tuned | x the true level | x the measured level |
+|---|---|---|---|
+| A x0.6 | 48.99 | 48.83 | 48.82 (0.59) |
+| B x0.6 | 48.10 | 47.42 | 47.87 (0.87) |
+| C x0.6 | 45.87 | 45.79 | 45.73 (1.36) |
+| A x1.6 | 38.86 | 40.10 | 40.10 (1.59) |
+| B x1.6 | 37.42 | 40.73 | 41.10 (1.73) |
+| C x1.6 | 37.14 | 39.08 | 39.97 (2.04) |
+
+Raising them for noisier footage gains 1.2-3.7 dB; lowering them for cleaner footage loses 0.1-0.7 dB,
+so they are only ever raised. (B and C are textured everywhere, with no flat area, which is why the
+measurement reads high there; real gig footage has flat dark background.) On the 1.70x gig clip, real
+4K, thresholds x1.7 remove 0.3 dB more noise in flat areas (37 % -> 36 % of the grain left), change
+moving areas by about 49 dB PSNR, and close-ups of the most-changed spots (moving fingers on frets)
+show no ghosting or smearing.
+
+The bigger lever on cleaner footage is fewer frames. Grain left in flat areas, legal 10-bit codes, real
+4K windows:
+
+| clip (noise level) | camera | full | medium (tr 4, fast search) | light (tr 3) |
+|---|---|---|---|---|
+| test clip (1.13), 60 s / 200 s | 1.21 / 1.34 | 0.455 / 0.458 | 0.51 / 0.51 | 0.56 / 0.56 |
+| Midnight Rodeo (0.65), 80 s / 180 s | 0.86 / 0.72 | 0.375 / 0.352 | 0.40 / 0.38 | 0.42 / 0.40 |
+| 2025-11-16 gig (0.66) | 0.59 | 0.31 | 0.34 | 0.35 |
+| Simon Joyner (1.70) | 1.34 | 0.50 | 0.57 | 0.63 |
+
+Light on a 0.65x clip leaves less grain than full on a 1.13x clip. So `--preset auto` picks light at
+0.75x or below, medium up to 0.9x, fast above, raises the thresholds by the level above 1 (at most 2x),
+and uses fast when there is too little shadow to measure. It prints and stamps the level and the choice.
+`--noise X` skips the measurement; the clip test checks `--preset auto --noise 1.5` chunked against a
+whole-clip run with the same settings (identical).
