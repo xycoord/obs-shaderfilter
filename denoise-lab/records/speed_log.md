@@ -1193,3 +1193,23 @@ Clip tool, 20 s of real 4K, two runs each alternated:
 
 Not measured on the PC. The presets use only existing settings plus `polish`, so they should work
 there; the gains will differ (the search is a smaller share of the PC's time).
+
+Correction, same day: the climb's real-footage script called `gpu_blend_yuv` with `full_range=False`,
+but the R50 V records full range (`color_range=pc`), so it read every level too dark (by about 6 % of the range near black). Below
+the noise transform's floor (DI -0.1, about full-range code 107) the darkest pixels were clipped,
+which lifted near-black areas by up to 25 codes in its outputs and made flat-area noise look lower
+than it is. The clip tool reads the range from the file and was never affected (its output's mean
+level matches the camera's to within 0.15 code at every brightness on these windows; only the
+sub-black noise tail is clipped, raising the darkest 0.1 % of samples by up to 5 codes). Speeds are
+unaffected. The presets' real-footage noise removal, re-measured with the right range:
+
+| preset | real noise removed (60 s / 200 s) | grain left in flat areas |
+|---|---|---|
+| full | 9.81 / 10.64 dB | 32 / 29 % |
+| fast | 9.75 / 10.62 | 33 / 29 % |
+| medium | 8.81 / 9.68 (1.0 dB less) | 36 / 33 % |
+| light | 8.07 / 8.87 (1.75 dB less) | 40 / 36 % |
+
+So each frame fewer each side costs about 0.5-0.8 dB, and the presets' order and the choice of fast's
+search stand. The close-ups above came from the mis-read outputs; side by side on the clip tool's own
+output (20 s, full and light) the presets look as described.

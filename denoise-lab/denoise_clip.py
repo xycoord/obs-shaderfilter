@@ -40,7 +40,7 @@ TR = 6       # gpu_blend's temporal radius: frames of context each side of every
 # 6 frames either side but searches for motion with 2 diamond steps instead of 4 and no final diagonal
 # check: about 25 % less GPU time, noise removal within 0.1 dB, the synthetic quality guard within
 # its limits. "medium" and "light" also average fewer frames (4 and 3 either side): about 40 % and
-# 50 % less GPU time, removing about 0.8 and 1.5 dB less noise.
+# 50 % less GPU time, removing about 1 and 1.75 dB less noise.
 PRESETS = {
     "full": dict(tr=6, search_range=4, polish=True),
     "fast": dict(tr=6, search_range=2, polish=False),
