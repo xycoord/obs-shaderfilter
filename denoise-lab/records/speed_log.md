@@ -1442,3 +1442,88 @@ Same result to the last digit (0.9406377618883617 on 108,995 blocks). Warm calls
 3 threads 5.5, 6 threads 4.1; a fresh process 7-7.3 s. In the tool: "measured in 8 s" for the first
 clip, against about 20 before. Both test files pass. Not timed on the Mac (16 GB, so 3 threads).
 
+
+### ProRes coded on the GPU: medium 39 -> 49 fps, light 39 -> 55 on the PC (2026-12-04)
+
+At medium and light the PC's limit had become ffmpeg's `prores_aw` on the CPU (the main thread
+waited 3-6 s a clip on the writer). `prores-fast` is now coded on the card (`gpu/src/prores.rs`,
+`gpu/src/wgsl/prores.wgsl`), bit for bit what `prores_aw` writes (ffmpeg 8.0
+`proresenc_anatoliy.c`: its DCT, slices, codes and rate control), so a 4K frame comes back as its
+~1.3 MB packet instead of 33 MB of planes and no CPU encoder runs. The packets go into ffmpeg as a
+small hand-written Matroska stream with `-c:v copy -tag:v apcn` and the `setts` bitstream filter for
+the timestamps. The `.mov` has the same video frames (framemd5) and the same stream description as
+before except the encoder tag; the comment tag says "(coded on the GPU)". `GIGDENOISE_GPU_PRORES=0`
+goes back to `prores_aw` on the CPU. Checked identical to `prores_aw` on synthetic frames at 512x128,
+520x120, 136x48, 720x486, 1920x1080, 1928x1088 and all four profiles, 24 real 4K frames, the tool's own
+calls, and the whole clip and selects in `tests/test_denoise_clip.py`.
+
+How the encoder is split (each a compute pass): DCTs (a workgroup per slice and luma/chroma half);
+each slice plane's size at the profile's first quantiser; which slices rate control can take to
+another quantiser, and their sizes there; per frame, each slice's quantiser as a map from the one it
+starts on to the one it ends on, the maps chained by a parallel scan, and each slice's offset; the
+codes, a workgroup per slice plane. Rate control is the one sequential part of `prores_aw`: each
+slice starts on the quantiser the previous one ended on. On denoised footage about 99 % of slices
+stay on the first (qp 2 at `apcn`; a typical slice is about 400 bytes against a band top of 984), so
+only the slices over their band there, and those after them until one is under its band (back on
+the first), are counted at the others. The scan checks no other slice starts off the first
+quantiser; if one does, every slice is counted at every quantiser and the scan runs again (indirect
+dispatches that are empty otherwise; `GIGDENOISE_PRORES_NO_LIST=1` forces that path for tests, also
+identical).
+
+Encoder time on the RTX 2070 SUPER, ms per 24 4K frames, inside the tool's calls (one frame a
+record), `GIGDENOISE_PROFILE`:
+- first version, a thread per slice plane coding it alone: 65 (DCT 13.5 with four frames a record,
+  sizes at every quantiser 22.3, scan 2.9, writing 26.1);
+- each slice plane coded by a workgroup of 64, a thread a scan index across the slice's blocks, the
+  threads sharing their stretches' last nonzero coefficients so each starts where the one before left
+  off: writing 26 -> 20.7, but counting all five quantisers that way 22 -> 39;
+- sizes at the first quantiser only, plus the listed slices: 39 -> 10.1 + 3.4;
+- the writing pass reusing the counting pass's per-thread state and bits for slices on the first
+  quantiser: 19.5 -> 10.4;
+- the slices' rate-control maps worked out by a thread a slice before the scan: scan 7.8 -> 2.5 + 1.7;
+- now about 39: DCT 8.2, sizes 10.1 + 3.5, marking 2.5, maps 1.7, scan 2.5, writing 10.4.
+Tried and dropped: plain stores for the words a thread writes alone (no change: atomics weren't the
+cost), half a scan index a thread with 128-thread workgroups (count 10.1 -> 11.3), the slice plane
+loaded into workgroup memory first (count 12.6, writing 14.3: occupancy).
+
+A 24-frame call of the tool (saved calls, replayed, median of 9): 525 ms giving planes, 505 giving
+packets (530 with the first version). Whole clip (`gerry_80s.mov`, 960 frames, fps, two runs each,
+interleaved, before the pipe change below):
+
+| preset | GPU encoder | `prores_aw` |
+|---|---|---|
+| full | 32.9 / 32.9 | 32.2 / 32.1 |
+| fast | 37.9 / 38.5 | 38.7 / 38.4 |
+| medium | 49.1 / 49.5 | 39.6 / 39.0 |
+| light | 54.6 / 54.8 | 39.4 / 39.7 |
+
+**The decoder's pipe.** At fast the GPU route then waited 1.8 s a clip on decoding against 0.9.
+ffmpeg decodes this clip at about 90 fps on its own (Quick Sync, through the tool's pipe and reads),
+and still 79-89 with the tool's calls running on the card, but in the tool every third chunk took
+about 600 ms to read against 300. The reader waits for a buffer the card is done with (200-280 ms a
+chunk at fast, 50-100 at light), and with a 1 MB pipe ffmpeg stalls meanwhile and is slow to get
+going again. The pipe now holds about six frames (8 yuv422p10le frames' bytes, 133 MB at 4K): fast
+38.0 / 38.3 -> 39.7 / 39.4 (64 MB 38.8 / 38.7, 128 MB 39.4 / 39.2, 256 MB 39.5 / 39.3); medium
+48.5 -> 48.6, light 54.3 -> 54.0 (no change). So all four presets are now as fast or faster than
+with `prores_aw`, and light is faster than medium again.
+
+**Found on the way: the picture depends on free graphics memory.** Two runs of the same saved call
+gave different planes when another program (a second denoiser) held graphics memory during one of
+them: `_gpu_mem_mb` caps the plan at what the driver says is free, so the call was cut into column
+tiles, and tiled output differs from untiled (tile seams; also with `GIGDENOISE_MEM_MB` 3000 or 1500
+forced). The GPU encoder was identical to `prores_aw` on the tiled planes too. Not changed here.
+
+**Start-up: the card opened while ffmpeg starts.** A run spent about 2 s getting going: 0.9 s
+waiting for the first chunk, then a first call of 1.46 s (0.77 the second, 0.53 after). Opening the
+device (adapter, shader compiles) is 0.6 s of that, and happened at the first call, after the wait.
+The tool now opens it as soon as the decoder is started (on the main thread: the device is per
+thread). Whole clip at fast, four interleaved pairs: 39.5-39.8 -> 40.2-40.6 fps, same picture. The
+ProRes shaders compile in 13 ms, not worth moving; the rest of the first call is allocating its
+buffers, which needs the call's shapes.
+
+**The GPU route's .mov differs run to run in layout only.** Video and audio streams are identical
+(stream checksums the same across 8 runs), but where ffmpeg puts the audio chunks among the
+copied video packets depends on timing, so whole-file checksums differ; the CPU-encoder route's
+file repeats exactly. `-max_interleave_delta 0` still gave three different files in six runs, and cost about
+1 % (39.8 against 40.2), so it isn't used. Compare runs by stream (`ffmpeg -i x.mov -map 0:v -c copy
+-f md5 -`), not by file.

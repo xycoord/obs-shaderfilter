@@ -136,4 +136,30 @@ with tempfile.TemporaryDirectory() as d:
     print(f"--edl: {len(sel)} frames (clip {N}); used frames that differ from a whole-clip run: {bad_used or 'none'}; "
           f"others not black: {bad_black or 'none'}")
     assert len(sel) == N and not bad_used and not bad_black, "--edl output is wrong"
+
+    # 5. prores-fast coded on the GPU (the default where it can be) gives prores_aw's packets, with the
+    #    same timing, timecode and audio: whole clip and selects (black frames too), against
+    #    GIGDENOISE_GPU_PRORES=0 (ffmpeg's encoder). 1080 rows end in a part macroblock row.
+    def video_md5(f):
+        r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(f), "-map", "0:v", "-c", "copy", "-f", "framemd5", "-"],
+                           capture_output=True, text=True, check=True).stdout
+        return "".join(l for l in r.splitlines(True) if not l.startswith("#"))
+
+    def streams(f):
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "flat", str(f)], capture_output=True, text=True).stdout
+        return [l for l in r.splitlines() if "tags.encoder" not in l]
+
+    for label, extra, name in (("whole clip", [str(src)], "clip_dn.mov"),
+                               ("selects", [str(edl), str(src), "--handles", "0"], "clip.mov")):
+        res = {}
+        for gpu in ("1", "0"):
+            out = d_ / f"gpu_prores_{gpu}_{name}"
+            r = subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), *extra, "--out", str(out), "--codec", "prores-fast"],
+                               env={**os.environ, "GIGDENOISE_GPU_PRORES": gpu}, capture_output=True, text=True)
+            assert r.returncode == 0, f"prores-fast ({label}, GIGDENOISE_GPU_PRORES={gpu}) failed:\n{r.stdout[-2000:]}\n{r.stderr[-4000:]}"
+            res[gpu] = (video_md5(out / name), streams(out / name))
+        same = res["1"][0] == res["0"][0]
+        print(f"prores-fast on the GPU, {label}: video packets and timing {'identical to' if same else 'DIFFER from'} "
+              f"ffmpeg's prores_aw; streams {'the same' if res['1'][1] == res['0'][1] else 'DIFFER'}")
+        assert same and res["1"][1] == res["0"][1], f"GPU ProRes ({label}) differs from prores_aw"
     print("OK")

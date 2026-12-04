@@ -513,7 +513,7 @@ def _gpu_params(tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_si
 
 
 def gpu_blend_yuv(y, u, v, full_range, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_hi=1.0,
-                  hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None, carry=None,
+                  hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None, carry=None, prores=None,
                   polish=True):
     """gpu_blend on camera files' own samples: 10-bit 4:2:2 Y'CbCr in u16, y [T][H][W] and u, v
     [T][H][W/2] (full_range: 0..1023, else legal range), C-Log3 / Cinema Gamut. Returns legal-range
@@ -531,10 +531,10 @@ def gpu_blend_yuv(y, u, v, full_range, tr=6, light_tr=2, thsad=300, thsadc=450, 
     if out is None:
         out = (np.empty_like(y), np.empty_like(u), np.empty_like(v))
     out_first = keep[0] if keep is not None and out[0].shape[0] < t_len else 0
-    gigdenoise_gpu.denoise_tiles_yuv(y, u, v, *out, tiles, *_gpu_tables(), **_gpu_params(
+    pk = gigdenoise_gpu.denoise_tiles_yuv(y, u, v, *out, tiles, *_gpu_tables(), **_gpu_params(
         tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, polish),
-        clog3_io=True, full_range=bool(full_range), out_first=out_first, carry=carry)
-    return out
+        clog3_io=True, full_range=bool(full_range), out_first=out_first, carry=carry, prores=prores)
+    return out if prores is None else pk
 
 
 def v210_row_words(w):
@@ -543,11 +543,13 @@ def v210_row_words(w):
 
 
 def gpu_blend_v210(frames, width, full_range, tr=6, light_tr=2, thsad=300, thsadc=450, tex_lo=0.3, tex_hi=1.0,
-                   hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None, carry=None,
+                   hp_sigma=1.5, energy_sigma=3.0, search_range=4, margin=96, mem_mb=None, keep=None, out=None, carry=None, prores=None,
                   polish=True):
     """gpu_blend_yuv with v210 input, as ffmpeg's v210 encoder writes it: frames is uint32
     [T][H][v210_row_words(width)]. A third fewer bytes than the planes; the same output. (ffmpeg's
-    v210 keeps samples within 4..1019; camera C-Log3 stays well inside that.)"""
+    v210 keeps samples within 4..1019; camera C-Log3 stays well inside that.)
+    prores=profile (0-3): return the frames as ProRes packets coded on the GPU, bit for bit ffmpeg's
+    prores_aw (a list of bytes, one a kept frame), instead of filling out."""
     import gigdenoise_gpu
     t_len, h = frames.shape[:2]
     w = width
@@ -555,10 +557,10 @@ def gpu_blend_v210(frames, width, full_range, tr=6, light_tr=2, thsad=300, thsad
     if out is None:
         out = (np.empty((t_len, h, w), np.uint16), np.empty((t_len, h, w // 2), np.uint16), np.empty((t_len, h, w // 2), np.uint16))
     out_first = keep[0] if keep is not None and out[0].shape[0] < t_len else 0
-    gigdenoise_gpu.denoise_tiles_v210(frames, w, *out, tiles, *_gpu_tables(), **_gpu_params(
+    pk = gigdenoise_gpu.denoise_tiles_v210(frames, w, *out, tiles, *_gpu_tables(), **_gpu_params(
         tr, light_tr, thsad, thsadc, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, polish),
-        clog3_io=True, full_range=bool(full_range), out_first=out_first, carry=carry)
-    return out
+        clog3_io=True, full_range=bool(full_range), out_first=out_first, carry=carry, prores=prores)
+    return out if prores is None else pk
 
 
 DENOISERS["gpu_blend"] = (gpu_blend, {})

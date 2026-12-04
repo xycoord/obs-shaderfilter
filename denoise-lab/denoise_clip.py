@@ -173,6 +173,7 @@ def stamp(a, segments=None):
         rev = "unknown"
     switches = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("GIGDENOISE_"))
     return (f"gigdenoise denoise_clip {rev}, {time.strftime('%Y-%m-%d')}, {a.codec}"
+            + (" (coded on the GPU)" if getattr(a, "gpu_prores", False) else "")
             + (f", preset {a.preset}" if getattr(a, "preset", "full") != "full" else "")
             + (f" ({a.auto_note})" if getattr(a, "auto_note", None) else "")
             + (f", selects ({len(segments)} ranges)" if segments else "") + (f", {switches}" if switches else ""))
@@ -314,16 +315,21 @@ FF_PRIO = (getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
            if sys.platform == "win32" and os.environ.get("GIGDENOISE_FF_PRIO", "1") != "0" else 0)
 
 
-def decoder(cmd):
+def decoder(cmd, frame_bytes=0):
     """Start ffmpeg writing raw frames to a pipe; returns (process, unbuffered binary reader).
 
     Python's Windows pipes are created with the system's default buffer, and 4K frames squeezed
     through it came in at about 23 fps (40 unbuffered) against ffmpeg's own 60-70; a 1 MB pipe
-    reads at about 61. Unbuffered reads fill the frame buffers directly (`read_into`)."""
+    reads at about 61. Unbuffered reads fill the frame buffers directly (`read_into`).
+
+    The pipe holds about six frames (8 * frame_bytes, at least 1 MB), so ffmpeg keeps decoding
+    while the reader waits for a buffer the GPU is done with. With 1 MB it stalled for up to about
+    250 ms a chunk at --preset fast and then took twice as long over the next chunk's frames: on the
+    PC a whole 4K clip at fast waited 1.8 s on decoding against 0.9 (38.2 -> 39.3 fps, 2026-12-04)."""
     if sys.platform == "win32":
         import _winapi
         import msvcrt
-        r, w = _winapi.CreatePipe(None, 1 << 20)
+        r, w = _winapi.CreatePipe(None, max(1 << 20, 8 * frame_bytes))
         rfd, wfd = msvcrt.open_osfhandle(r, os.O_RDONLY), msvcrt.open_osfhandle(w, 0)
         try:
             proc = subprocess.Popen(cmd, stdout=wfd, stdin=subprocess.DEVNULL, creationflags=FF_PRIO)
@@ -344,6 +350,51 @@ def read_into(f, arr):
             return False
         got += n
     return True
+
+
+class MkvProRes:
+    """A minimal Matroska stream of ProRes packets (one video track, a cluster a frame), for ffmpeg to
+    copy into the .mov: ffmpeg has no demuxer for bare ProRes frames. The timestamps here are only
+    increasing; the reader's setts filter gives each frame its exact time, and the frame duration
+    (rounded to the nanosecond) gives the stream its frame rate, which the .mov's timecode track needs. Progressive, no aspect
+    ratio and an undetermined language, so the .mov comes out as prores_aw's own does (byte for byte
+    but for the encoder tag, checked 2026-12-04)."""
+
+    def __init__(self, f, w, h, fps, colour=(1, 2, 2, 1)):
+        self.f, self.n = f, 0
+        el, u = self._el, self._uint
+        ebml = el(0x1A45DFA3, u(0x4286, 1) + u(0x42F7, 1) + u(0x42F2, 4) + u(0x42F3, 8)
+                  + el(0x4282, b"matroska") + u(0x4287, 4) + u(0x4285, 2))
+        seg = bytes.fromhex("1853806701FFFFFFFFFFFFFF")          # Segment, size unknown
+        info = el(0x1549A966, u(0x2AD7B1, 1000000) + el(0x4D80, b"gigdenoise") + el(0x5741, b"gigdenoise"))
+        mat, trc, prim, rng = colour                              # BT.709 matrix, legal range
+        col = el(0x55B0, u(0x55B1, mat) + u(0x55B9, rng) + u(0x55BA, trc) + u(0x55BB, prim))
+        video = el(0xE0, u(0x9A, 2) + u(0x9D, 0) + u(0xB0, w) + u(0xBA, h) + u(0x54B2, 3) + col)
+        # the frame duration gives the stream its frame rate, which the .mov's timecode track needs
+        fn, fd = (int(x) for x in fps.split("/"))
+        dur = u(0x23E383, round(1e9 * fd / fn))
+        track = el(0xAE, u(0xD7, 1) + u(0x73C5, 1) + u(0x83, 1) + dur + el(0x86, b"V_PRORES") + el(0x22B59C, b"und") + video)
+        f.write(ebml + seg + info + el(0x1654AE6B, track))
+
+    @staticmethod
+    def _vint(n):
+        for k in range(1, 9):
+            if n < (1 << (7 * k)) - 1:
+                return ((1 << (7 * k)) | n).to_bytes(k, "big")
+        raise ValueError(n)
+
+    @classmethod
+    def _el(cls, id_, payload):
+        return id_.to_bytes((id_.bit_length() + 7) // 8, "big") + cls._vint(len(payload)) + payload
+
+    @classmethod
+    def _uint(cls, id_, v):
+        return cls._el(id_, v.to_bytes(max(1, (v.bit_length() + 7) // 8), "big"))
+
+    def write(self, pkt):
+        block = self._vint(1) + b"\x00\x00\x80" + pkt         # track 1, time +0, keyframe
+        self.f.write(self._el(0x1F43B675, self._uint(0xE7, self.n) + self._el(0xA3, block)))
+        self.n += 1
 
 
 def denoise(src, dst, info, a, segments=None):
@@ -372,6 +423,11 @@ def denoise(src, dst, info, a, segments=None):
     v210 = yuv and hasattr(g, "denoise_tiles_v210") and os.environ.get("GIGDENOISE_V210", "1") != "0"
     rw = denoisers.v210_row_words(w)
     raw_out = ["-c:v", "v210", "-f", "rawvideo"] if v210 else ["-f", "rawvideo", "-pix_fmt", "yuv422p10le"]
+    # prores-fast is coded on the GPU, bit for bit what ffmpeg's prores_aw writes (gpu/src/prores.rs):
+    # only each frame's packet comes back from the card (about 1.5 MB at 4K, not 33 MB of planes), no
+    # CPU encoder runs, and ffmpeg only copies the packets into the .mov. GIGDENOISE_GPU_PRORES=0: CPU.
+    gpu_pr = (a.codec == "prores-fast" and v210 and hasattr(g, "prores_encode")
+              and os.environ.get("GIGDENOISE_GPU_PRORES", "1") != "0")
     # (GIGDENOISE_DEC_THREADS / GIGDENOISE_ENC_THREADS cap ffmpeg's threads, for measuring)
     dthr = ["-threads", os.environ["GIGDENOISE_DEC_THREADS"]] if os.environ.get("GIGDENOISE_DEC_THREADS") else []
     ethr = ["-threads", os.environ["GIGDENOISE_ENC_THREADS"]] if os.environ.get("GIGDENOISE_ENC_THREADS") else []
@@ -380,13 +436,20 @@ def denoise(src, dst, info, a, segments=None):
     # shifting colours (skin towards magenta, luma down 3-5 codes; fixed 2026-12-02).
     # -nostdin: without it ffmpeg also polls its standard input for keys, and now and then quit
     # early (exit code 0) partway through a clip, so writing to it failed with OSError 22 (2026-12-02).
-    enc = subprocess.Popen(["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "yuv422p10le",
-                            "-color_range", "tv", "-colorspace", "bt709",
-                            "-s", f"{w}x{h}", "-r", info["fps"], "-i", "-", *ss, "-i", str(src), *t, "-map", "0:v"]
+    # (with GPU ProRes the frames come as packets in Matroska, copied; setts gives frame n the time
+    # n * fd / fn, as the raw input's -r does, so the .mov's timing is the same)
+    a.gpu_prores = gpu_pr                          # (for the output's comment tag)
+    v_in = (["-f", "matroska", "-i", "-"] if gpu_pr else
+            ["-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-color_range", "tv", "-colorspace", "bt709",
+             "-s", f"{w}x{h}", "-r", info["fps"], "-i", "-"])
+    v_codec = (["-c:v", "copy", "-tag:v", "apcn", "-bsf:v", f"setts=ts=N*{fd}:duration={fd}:time_base=1/{fn}"]
+               if gpu_pr else [*codec_args(a.codec), *ethr])
+    enc = subprocess.Popen(["ffmpeg", "-v", "error", "-nostdin", "-y", *v_in, *ss, "-i", str(src), *t, "-map", "0:v"]
                            + (["-map", "1:a?"] if info["audio"] and a.codec != "raw" else [])
-                           + [*codec_args(a.codec), *ethr, *(tail_args(info, a) if a.codec != "raw" else []),
+                           + [*v_codec, *(tail_args(info, a) if a.codec != "raw" else []),
                               *(["-metadata", f"comment={stamp(a, segments)}"] if a.codec != "raw" else []), str(dst)],
                            stdin=subprocess.PIPE, bufsize=fsize, creationflags=FF_PRIO)
+    mkv = MkvProRes(enc.stdin, w, h, info["fps"]) if gpu_pr else None
 
     # New frames read per GPU call. On a Mac the CPU and GPU share memory, and at 4K 24 frames a call
     # peaked at 8.9 GB and pushed a 16 GB M1 Pro into swap; 12 peaks at 5.6 GB with no swapping and
@@ -427,14 +490,27 @@ def denoise(src, dst, info, a, segments=None):
 
     def writer():
         yb, ub, vb = (np.empty((1, h, w), np.uint16), np.empty((1, h, w2), np.uint16), np.empty((1, h, w2), np.uint16))
+        black_pk = None
         while (job := to_write.get()) is not None:
             try:
                 if job[0] == "black":            # ("black", frames)
+                    if mkv is not None and black_pk is None:
+                        black_pk = g.prores_encode(*(p[None] for p in black), 2)[0]
                     for _ in range(job[1]):
                         if enc_failed.is_set():
                             break
-                        for plane in black:
-                            enc.stdin.write(plane.data)
+                        if mkv is not None:
+                            mkv.write(black_pk)
+                        else:
+                            for plane in black:
+                                enc.stdin.write(plane.data)
+                        written[0] += 1
+                    continue
+                if job[0] == "packets":          # ("packets", output buffer (unused), packets)
+                    for pk in job[2]:
+                        if enc_failed.is_set():
+                            break
+                        mkv.write(pk)
                         written[0] += 1
                     continue
                 _, bi, a0, a1 = job              # ("frames", output buffer, first, end)
@@ -452,7 +528,7 @@ def denoise(src, dst, info, a, segments=None):
                 enc_error[0] = enc_error[0] or repr(e)
                 enc_failed.set()
             finally:
-                if job[0] == "frames":
+                if job[0] in ("frames", "packets"):
                     free[job[1]].release()
         try:
             enc.stdin.close()
@@ -489,7 +565,7 @@ def denoise(src, dst, info, a, segments=None):
             seek = ["-ss", f"{(f - 0.5) * fd / fn:.6f}"] if f > 0 else []
             count = ["-frames:v", str(lead + n_out + tail)]
         dec, dec_out = decoder(["ffmpeg", "-v", "error", "-nostdin", *hw, *dthr, *seek, "-i", str(src), *count,
-                                "-map", "0:v:0", "-fps_mode", "passthrough", *hvf, *raw_out, "-"])
+                                "-map", "0:v:0", "-fps_mode", "passthrough", *hvf, *raw_out, "-"], fsize)
         in_free = [threading.Semaphore(1), threading.Semaphore(1)]
         filled = queue.Queue()
 
@@ -525,6 +601,10 @@ def denoise(src, dst, info, a, segments=None):
                 bi ^= 1
 
         threading.Thread(target=reader, daemon=True).start()
+        # Open the card (device and shader compiles, 0.6 s on the PC) while ffmpeg starts decoding,
+        # rather than at the first GPU call after it: the whole 4K clip at fast 39.7 -> 40.4 fps. On
+        # this thread, as the device is per thread and the GPU calls run here; a no-op after the first.
+        g.max_binding()
         # Chunk c's buffer holds input frames [start - carry, start + n): `carry` frames from before
         # (2*TR, fewer at the stretch's start) and n new ones. It outputs frames up to start + n - TR,
         # the last that has its TR frames of context after it (or to the end on the last chunk), from
@@ -556,9 +636,9 @@ def denoise(src, dst, info, a, segments=None):
                 m = 2 * TR + n - i0
                 keep = (done - first_in, end - first_in)
                 if v210:
-                    denoisers.gpu_blend_v210(ins[bi][0][i0:2 * TR + n], w, info["range"] == "pc", keep=keep,
-                                             out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]), carry=stream_carry(carry),
-                                             tr=TR, **PARAMS)
+                    pk = denoisers.gpu_blend_v210(ins[bi][0][i0:2 * TR + n], w, info["range"] == "pc", keep=keep,
+                                                  out=tuple(arr[:keep[1] - keep[0]] for arr in outs[ob]), carry=stream_carry(carry),
+                                                  tr=TR, prores=2 if gpu_pr else None, **PARAMS)
                 elif yuv:
                     yi, ui, vi = (arr[i0:2 * TR + n] for arr in ins[bi])
                     denoisers.gpu_blend_yuv(yi, ui, vi, info["range"] == "pc", keep=keep,
@@ -568,7 +648,10 @@ def denoise(src, dst, info, a, segments=None):
                     denoisers.gpu_blend(ins[bi][0][i0:2 * TR + n], clog3_io=True, keep=keep, out=outs[ob][0][:m],
                                         tr=TR, **PARAMS)
                 c4 = time.time()
-                to_write.put(("frames", ob, done - first_in, end - first_in))
+                if gpu_pr:
+                    to_write.put(("packets", ob, pk))
+                else:
+                    to_write.put(("frames", ob, done - first_in, end - first_in))
                 ob_[0] ^= 1
                 denoised[0] += end - done
                 done = end

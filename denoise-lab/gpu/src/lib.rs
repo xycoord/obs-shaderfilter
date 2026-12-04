@@ -11,6 +11,8 @@ use numpy::{PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArra
 use pyo3::prelude::*;
 use wgpu::util::DeviceExt;
 
+mod prores;
+
 const COMMON: &str = include_str!("wgsl/common.wgsl");
 /// Edge padding of the search's 8-bit brightness levels, in pixels; must match LPAD in common.wgsl.
 const LUM_PAD: u32 = 64;
@@ -662,7 +664,16 @@ impl Whole {
 /// files in, editing codecs out), converted on the GPU so a quarter as many bytes cross the bus.
 pub enum Io<'a, 'b> {
     Rgb { input: ArrayView4<'a, f32>, out: &'b mut ArrayViewMut4<'a, f32>, in_whole: Option<&'b Whole>, out_whole: Option<&'b Whole> },
-    Yuv { input: YuvIn<'a>, oy: ArrayViewMut3<'a, u16>, ou: ArrayViewMut3<'a, u16>, ov: ArrayViewMut3<'a, u16>, full_range: bool },
+    Yuv { input: YuvIn<'a>, oy: ArrayViewMut3<'a, u16>, ou: ArrayViewMut3<'a, u16>, ov: ArrayViewMut3<'a, u16>, full_range: bool,
+          pr: Option<PrOut<'b>> },
+}
+
+/// Output as ProRes packets coded on the GPU (prores.rs) rather than planes: for a piece that is the
+/// whole frame. Profile 0-3, the header's colour bytes, and where the packets go (in frame order).
+pub struct PrOut<'b> {
+    pub profile: u32,
+    pub colour: [u8; 3],
+    pub packets: &'b mut Vec<Vec<u8>>,
 }
 
 /// 10-bit 4:2:2 input for one piece: planes in u16, or v210 frames (6 pixels in four 32-bit words,
@@ -1077,7 +1088,23 @@ pub fn run(
     let (ta, tb, energy) = (gpu.empty(one), gpu.empty(one), gpu.empty(one));
     let nosub = gpu.empty(1); // blur.wgsl's unused fourth input
     let mut pending: Option<(wgpu::Buffer, usize, usize, wgpu::SubmissionIndex)> = None;
+    // ProRes on the GPU: each batch's frames are coded from b_out into one of the encoder's two packet
+    // buffers in turn, and only the packets are copied back (pr_pending), not the planes.
+    let pr_req = match &io { Io::Yuv { pr: Some(o), .. } => Some((o.profile, o.colour)), _ => None };
+    let penc = pr_req.map(|(pf, col)| prores::take(gpu, ow, oh, pf, per, col));
+    let mut pr_pending: Option<(wgpu::Buffer, usize, usize, usize, wgpu::SubmissionIndex, usize)> = None;
+    let pr_drain = |(st, cap, a, b, idx, slot): (wgpu::Buffer, usize, usize, usize, wgpu::SubmissionIndex, usize), io: &mut Io, t_rd: &mut f64| {
+        let t0 = std::time::Instant::now();
+        let slice = st.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).unwrap();
+        let view = slice.get_mapped_range().expect("map");
+        let pk = penc.as_ref().unwrap().packets(gpu, &view, cap, b - a, slot).unwrap_or_else(|e| panic!("{e}"));
+        if let Io::Yuv { pr: Some(o), .. } = io { o.packets.extend(pk); }
+        *t_rd += t0.elapsed().as_secs_f64();
+    };
     let mut t_rd = 0.0;
+    let mut t_pr = 0.0;
     let mut dbg_t = [0.0f64; 3]; // GIGDENOISE_DBG: read-back wait, copy, release
     let t_run = std::time::Instant::now();
     let mut drain = |(staging, a, b, idx): (wgpu::Buffer, usize, usize, wgpu::SubmissionIndex), io: &mut Io| {
@@ -1205,7 +1232,14 @@ pub fn run(
         } else {
             gpu.dispatch(&mut e, "final", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab, &b_out], ow as u32, oh as u32, nf);
         }
-        let staging = out_import.is_none().then(|| {
+        let mut pr_st = None;
+        if let Some(enc) = &penc {
+            let slot = (a / per) % 2;
+            enc.record(gpu, &mut e, &b_out, 0, frame_words, b - a, slot);
+            let cap = enc.cap();
+            pr_st = Some((enc.copy_back(gpu, &mut e, b - a, slot), cap, slot));
+        }
+        let staging = (out_import.is_none() && penc.is_none()).then(|| {
             let bytes = ((b - a) * frame_words * 4) as u64;
             let st = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None, size: bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
@@ -1215,9 +1249,14 @@ pub fn run(
         });
         let idx = gpu.queue.submit([e.finish()]);
         if let Some(prev) = pending.take() { drain(prev, &mut io); }
-        pending = staging.map(|st| (st, a, b, idx));
+        pending = staging.map(|st| (st, a, b, idx.clone()));
+        if let Some(prev) = pr_pending.take() { pr_drain(prev, &mut io, &mut t_pr); }
+        pr_pending = pr_st.map(|(st, cap, slot)| (st, cap, a, b, idx, slot));
     }
     if let Some(prev) = pending.take() { drain(prev, &mut io); }
+    if let Some(prev) = pr_pending.take() { pr_drain(prev, &mut io, &mut t_pr); }
+    if let Some(enc) = penc { prores::put(enc); }
+    t_rd += t_pr;
     if out_import.is_some() {
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     }
@@ -1278,6 +1317,7 @@ thread_local! {
 #[pyfunction]
 fn release_pool() {
     drop_store();
+    prores::release();
     POOL.with(|p| {
         let mut p = p.borrow_mut();
         p.free.clear();
@@ -1581,7 +1621,8 @@ fn tiles_yuv(
     tiles: Vec<[usize; 12]>, ft: Vec<f32>, fwd_lo: f32, fwd_step: f32, m: Vec<f32>, mi: Vec<f32>, it: Vec<f32>,
     il: [f32; 3], is: [f32; 3], tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
     energy_sigma: f32, search_range: u32, polish: bool, clog3_io: bool, full_range: bool, out_first: usize, carry: Option<usize>,
-) -> PyResult<()> {
+    prores: Option<(u32, [u8; 3])>,
+) -> PyResult<Vec<Vec<u8>>> {
     let (t_len, h, w) = src.dim();
     let err = |m: &str| Err(pyo3::exceptions::PyValueError::new_err(format!("{name}: {m}")));
     // A stream keeps its frames on the GPU between calls (FrameStore) when a call is one piece of
@@ -1601,9 +1642,15 @@ fn tiles_yuv(
         }
         if [X0, X1, x0, x1].iter().any(|x| x % 4 != 0) { return err("tile x bounds must be multiples of 4"); }
     }
-    py.detach(|| -> Result<(), String> {
+    if let Some((pf, _)) = prores {
+        if pf > 3 || w > 65534 || h > 65535 { return err("prores: profile 0-3, frames up to 65534x65535"); }
+    }
+    py.detach(|| -> Result<Vec<Vec<u8>>, String> {
         let gpu = gpu_ref().as_ref().map_err(|e| e.clone())?;
         if stream.is_none() { drop_store(); }
+        // ProRes: coded inside run() when the call is one piece of whole frames; otherwise from the
+        // planes once all the pieces are in.
+        let mut packets = Vec::new();
         pool_begin(&tiles.iter().map(|k| [k[1] - k[0], k[3] - k[2], k[5] - k[4], k[7] - k[6], k[9] - k[8], k[11] - k[10]]).collect::<Vec<_>>());
         for k in &tiles {
             let [S, E, Y0, Y1, X0, X1, s0, e0, y0, y1, x0, x1] = *k;
@@ -1612,12 +1659,19 @@ fn tiles_yuv(
                 oy: oya.slice_mut(s![s0 - out_first..e0 - out_first, y0..y1, x0..x1]),
                 ou: oua.slice_mut(s![s0 - out_first..e0 - out_first, y0..y1, x0 / 2..x1 / 2]),
                 ov: ova.slice_mut(s![s0 - out_first..e0 - out_first, y0..y1, x0 / 2..x1 / 2]), full_range,
+                pr: prores.filter(|_| whole).map(|(profile, colour)| PrOut { profile, colour, packets: &mut packets }),
             };
             run(gpu, io, (s0 - S, y0 - Y0, x0 - X0), stream, &ft, fwd_lo, fwd_step, &m, &mi, &it, il, is, tr, light_tr,
                 th_y, th_c, tex_lo, tex_hi, hp_sigma, energy_sigma, search_range, polish, clog3_io);
         }
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        Ok(())
+        if let (Some((pf, col)), false) = (prores, whole) {
+            let f0 = tiles.iter().map(|k| k[6]).min().unwrap_or(out_first) - out_first;
+            let f1 = tiles.iter().map(|k| k[7]).max().unwrap_or(out_first) - out_first;
+            packets = prores::encode_planes(gpu, oya.slice(s![f0..f1, .., ..]), oua.slice(s![f0..f1, .., ..]),
+                                            ova.slice(s![f0..f1, .., ..]), pf, col)?;
+        }
+        Ok(packets)
     })
     .map_err(pyo3::exceptions::PyRuntimeError::new_err)
 }
@@ -1636,7 +1690,7 @@ fn vec_of<D: numpy::ndarray::Dimension>(a: &numpy::PyReadonlyArray<'_, f32, D>) 
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (y, u, v, oy, ou, ov, tiles, fwd_tables, fwd_lo, fwd_step, matrix, inv_matrix, inv_tables, inv_lo, inv_step,
                     tr=6, light_tr=2, th_y=2.39, th_c=3.58, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-                    energy_sigma=3.0, search_range=4, polish=true, clog3_io=false, full_range=false, out_first=0, carry=None))]
+                    energy_sigma=3.0, search_range=4, polish=true, clog3_io=false, full_range=false, out_first=0, carry=None, prores=None, prores_colour=(2, 2, 1)))]
 fn denoise_tiles_yuv<'py>(
     py: Python<'py>, y: PyReadonlyArray3<'py, u16>, u: PyReadonlyArray3<'py, u16>, v: PyReadonlyArray3<'py, u16>,
     mut oy: PyReadwriteArray3<'py, u16>, mut ou: PyReadwriteArray3<'py, u16>, mut ov: PyReadwriteArray3<'py, u16>,
@@ -1645,7 +1699,8 @@ fn denoise_tiles_yuv<'py>(
     inv_tables: PyReadonlyArray2<'py, f32>, inv_lo: PyReadonlyArray1<'py, f32>, inv_step: PyReadonlyArray1<'py, f32>,
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
     energy_sigma: f32, search_range: u32, polish: bool, clog3_io: bool, full_range: bool, out_first: usize, carry: Option<usize>,
-) -> PyResult<()> {
+    prores: Option<u32>, prores_colour: (u8, u8, u8),
+) -> PyResult<Option<Vec<Bound<'py, pyo3::types::PyBytes>>>> {
     let (ya, ua, va) = (y.as_array(), u.as_array(), v.as_array());
     let (t_len, h, w) = ya.dim();
     if ua.dim() != (t_len, h, w / 2) || va.dim() != (t_len, h, w / 2) {
@@ -1655,7 +1710,9 @@ fn denoise_tiles_yuv<'py>(
     tiles_yuv(py, "denoise_tiles_yuv", YuvSrc::Planar(ya, ua, va), oy.as_array_mut(), ou.as_array_mut(), ov.as_array_mut(),
         tiles, vec_of(&fwd_tables), fwd_lo, fwd_step, vec_of(&matrix), vec_of(&inv_matrix), vec_of(&inv_tables),
         [il[0], il[1], il[2]], [is[0], is[1], is[2]], tr, light_tr, th_y, th_c, tex_lo, tex_hi, hp_sigma,
-        energy_sigma, search_range, polish, clog3_io, full_range, out_first, carry)
+        energy_sigma, search_range, polish, clog3_io, full_range, out_first, carry,
+        prores.map(|pf| (pf, [prores_colour.0, prores_colour.1, prores_colour.2])))
+        .map(|pk| prores.map(|_| pk.iter().map(|p| pyo3::types::PyBytes::new(py, p)).collect()))
 }
 
 /// denoise_tiles_yuv with v210 input: frames [T][H][row words] as ffmpeg's v210 encoder writes
@@ -1665,7 +1722,7 @@ fn denoise_tiles_yuv<'py>(
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (frames, width, oy, ou, ov, tiles, fwd_tables, fwd_lo, fwd_step, matrix, inv_matrix, inv_tables, inv_lo, inv_step,
                     tr=6, light_tr=2, th_y=2.39, th_c=3.58, tex_lo=0.3, tex_hi=1.0, hp_sigma=1.5,
-                    energy_sigma=3.0, search_range=4, polish=true, clog3_io=false, full_range=false, out_first=0, carry=None))]
+                    energy_sigma=3.0, search_range=4, polish=true, clog3_io=false, full_range=false, out_first=0, carry=None, prores=None, prores_colour=(2, 2, 1)))]
 fn denoise_tiles_v210<'py>(
     py: Python<'py>, frames: PyReadonlyArray3<'py, u32>, width: usize,
     mut oy: PyReadwriteArray3<'py, u16>, mut ou: PyReadwriteArray3<'py, u16>, mut ov: PyReadwriteArray3<'py, u16>,
@@ -1674,7 +1731,8 @@ fn denoise_tiles_v210<'py>(
     inv_tables: PyReadonlyArray2<'py, f32>, inv_lo: PyReadonlyArray1<'py, f32>, inv_step: PyReadonlyArray1<'py, f32>,
     tr: usize, light_tr: usize, th_y: f32, th_c: f32, tex_lo: f32, tex_hi: f32, hp_sigma: f32,
     energy_sigma: f32, search_range: u32, polish: bool, clog3_io: bool, full_range: bool, out_first: usize, carry: Option<usize>,
-) -> PyResult<()> {
+    prores: Option<u32>, prores_colour: (u8, u8, u8),
+) -> PyResult<Option<Vec<Bound<'py, pyo3::types::PyBytes>>>> {
     let fa = frames.as_array();
     if fa.dim().2 < 4 * width.div_ceil(6) {
         return Err(pyo3::exceptions::PyValueError::new_err("denoise_tiles_v210: rows are shorter than width pixels of v210"));
@@ -1683,7 +1741,29 @@ fn denoise_tiles_v210<'py>(
     tiles_yuv(py, "denoise_tiles_v210", YuvSrc::V210(fa, width), oy.as_array_mut(), ou.as_array_mut(), ov.as_array_mut(),
         tiles, vec_of(&fwd_tables), fwd_lo, fwd_step, vec_of(&matrix), vec_of(&inv_matrix), vec_of(&inv_tables),
         [il[0], il[1], il[2]], [is[0], is[1], is[2]], tr, light_tr, th_y, th_c, tex_lo, tex_hi, hp_sigma,
-        energy_sigma, search_range, polish, clog3_io, full_range, out_first, carry)
+        energy_sigma, search_range, polish, clog3_io, full_range, out_first, carry,
+        prores.map(|pf| (pf, [prores_colour.0, prores_colour.1, prores_colour.2])))
+        .map(|pk| prores.map(|_| pk.iter().map(|p| pyo3::types::PyBytes::new(py, p)).collect()))
+}
+
+/// ProRes 422 packets of frames of 10-bit 4:2:2 planes, coded on the GPU bit for bit as ffmpeg's
+/// prores_aw codes them: y [T][H][W], u and v [T][H][W/2] (u16, legal range), profile 0-3 (proxy,
+/// LT, 422, HQ). colour: the frame header's primaries, transfer and matrix bytes, which prores_aw
+/// takes from its input frames (2, 2, 1 for the clip tool's input: unspecified, unspecified, BT.709).
+#[pyfunction]
+#[pyo3(signature = (y, u, v, profile=2, colour=(2, 2, 1)))]
+fn prores_encode<'py>(py: Python<'py>, y: PyReadonlyArray3<'py, u16>, u: PyReadonlyArray3<'py, u16>, v: PyReadonlyArray3<'py, u16>,
+                      profile: u32, colour: (u8, u8, u8)) -> PyResult<Vec<Bound<'py, pyo3::types::PyBytes>>> {
+    let (ya, ua, va) = (y.as_array(), u.as_array(), v.as_array());
+    let (t, h, w) = ya.dim();
+    if w % 2 != 0 || ua.dim() != (t, h, w / 2) || va.dim() != (t, h, w / 2) || profile > 3 || w > 65534 || h > 65535 {
+        return Err(pyo3::exceptions::PyValueError::new_err("prores_encode: y must be [T][H][W] (W even), u and v [T][H][W/2], profile 0-3"));
+    }
+    let pk = py.detach(|| -> Result<Vec<Vec<u8>>, String> {
+        let gpu = gpu_ref().as_ref().map_err(|e| e.clone())?;
+        prores::encode_planes(gpu, ya, ua, va, profile, [colour.0, colour.1, colour.2])
+    }).map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+    Ok(pk.iter().map(|p| pyo3::types::PyBytes::new(py, p)).collect())
 }
 
 #[pymodule]
@@ -1699,5 +1779,6 @@ fn gigdenoise_gpu(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(available_memory, m)?)?;
     m.add_function(wrap_pyfunction!(yuv422_to_rgb, m)?)?;
     m.add_function(wrap_pyfunction!(rgb_to_yuv422, m)?)?;
+    m.add_function(wrap_pyfunction!(prores_encode, m)?)?;
     Ok(())
 }
