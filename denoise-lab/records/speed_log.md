@@ -1311,6 +1311,8 @@ at 83-94 % and the GPU calls stretched from 396 to about 510 ms (host copies com
 still GPU-bound (34.5 GPU-only vs 29 in the tool), fast partly. More GPU work on the PC only helps
 full and fast; medium and light need the decode off the CPU. The RTX 2070 SUPER's NVDEC can't decode
 HEVC 4:2:2; the i5-13500's UHD 770 can (Quick Sync), but its integrated graphics is off in the BIOS.
+(Not so, it turned out: with decoding moved to Quick Sync the CPU sat at about 45 % and light was
+still 38 fps. See "Quick Sync decoding on the PC" below.)
 
 ### Hill climb on the fast preset, RTX 2070 SUPER (2026-12-04): plateau, nothing kept
 
@@ -1336,3 +1338,38 @@ The clip tool at fast spends about 650 ms per call in GPU calls against about 52
 would need for its smaller v210 upload with the frame ring: the rest is the CPU, full with ffmpeg
 (see "Why light is no faster than medium"). So on this PC the next fast gain is decoding off the
 CPU (Quick Sync on the i5-13500's integrated graphics, off in the BIOS), not shader work.
+(Wrong about the cause: see the next section.)
+
+### Quick Sync decoding on the PC (2026-12-04)
+
+With the i5-13500's UHD 770 turned on in the BIOS and Intel's driver 32.0.101.7092 installed, ffmpeg
+decodes the camera's HEVC Rext 10-bit 4:2:2 on it (`-hwaccel qsv -hwaccel_output_format qsv`, then
+`hwdownload,format=y210le`). On `gerry_80s.mov` (10 s in): frames bit-identical to software decoding,
+both as yuv422p10le and as v210; decoding 20 s to v210 at 110.6 fps against 76.6 in software, CPU
+about 35 % against 63 %. D3D11VA on the Intel adapter gave no gain (72 fps, CPU unchanged).
+
+| job (gerry_80s.mov) | software decode | Quick Sync | output |
+|---|---|---|---|
+| denoise, fast, 20 s (fps while running, two runs each) | 39.1 / 39.2 | 37.0 / 36.9 | identical |
+| denoise, light, 20 s (whole run, two each) | 37.9 / 38.1 | 39.1 / 37.5 | identical |
+| `--proxy`, 971 frames (three each) | 13.1 / 14.5 / 14.5 s | 7.4 / 7.9 / 7.4 s | identical |
+| `--no-denoise`, 40 s (three each) | 17.8 / 15.7 / 15.6 s | 10.7 / 11.4 / 11.7 s | identical |
+
+So the earlier explanation was wrong: denoising on this PC is not waiting on the CPU. With Quick Sync
+the CPU dropped from about 65 % to 45 % during a fast run and the main thread still waited on decoding
+only 0.9 s of 15; the GPU calls took 13.8 s (13.5 with software decoding). At light, GPU calls 11.0 s
+of 480 frames against about 7.9 s for the card alone on planar input (396 ms a 24-frame call), so the
+gap between the tool and the card is inside the GPU call as the tool makes it (v210 input, frame ring,
+carry, read-back), not the decoder. Fast is a little slower with Quick Sync, perhaps memory bandwidth:
+the integrated graphics shares the CPU's DDR4 with the uploads to the card. Not looked into.
+
+Kept: proxies and `--no-denoise` decode with Quick Sync by default on Windows (about 1.85x and 1.45x
+faster), after a one-frame trial decode, falling back to software if it fails; only for 10-bit 4:2:2
+sources (the only format checked). Denoising keeps software decoding (`GIGDENOISE_QSV=1` for Quick Sync,
+`GIGDENOISE_QSV=0` off everywhere). The same change gives proxies and `--no-denoise` VideoToolbox on a
+Mac, as denoising already had (bit-identical there, falling back to software); not yet timed on the
+Mac. Default denoise output unchanged (video md5 ...5239822d both ways). Tests pass, also with
+`GIGDENOISE_QSV=1`.
+
+Next on the PC, if anything: why the tool's GPU call at light takes about 11 s per 480 frames against
+about 8 for the card alone (the v210/ring path against the planar measure).

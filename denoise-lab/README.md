@@ -17,7 +17,9 @@ hardware encoder.
 
 - **Windows:** free Resolve on Windows can't open the camera's 10-bit 4:2:2 HEVC, but it can open
   these, so this also replaces any separate "make it editable" transcode. `--no-denoise` does just
-  that conversion, faster.
+  that conversion, faster. Proxies and `--no-denoise` decode on the CPU's Intel graphics (Quick
+  Sync) where it can, which gives the same frames in about half the time; denoising doesn't use it,
+  as it was no faster there (`GIGDENOISE_QSV=1` turns it on, `GIGDENOISE_QSV=0` off everywhere).
 - **macOS:** free Resolve opens the camera files itself, so the tool is only for denoising. ProRes
   is written on the Mac's hardware encoder where ffmpeg has `prores_videotoolbox`.
 
@@ -99,8 +101,9 @@ A gig's footage is mostly unused, so you can edit first and denoise only the sho
 1. **Something to edit with.** On a Mac, edit the camera files directly. On Windows, where free
    Resolve can't open them, make small proxies first:
    `denoise_clip.py "E:\gig" --proxy` writes `E:\gig\proxies\<name>.mov` for each clip: 1920 wide,
-   ProRes 422 Proxy, with the camera's timecode and audio (about 0.18 GB a minute, about 3x real
-   time on the PC). Or drag the gig folder onto `make_proxies.bat`.
+   ProRes 422 Proxy, with the camera's timecode and audio (about 0.18 GB a minute; about 5x real
+   time on the PC, decoding on the CPU's Intel graphics with Quick Sync, 3x without). Or drag the
+   gig folder onto `make_proxies.bat`.
 2. **Edit** in Resolve, then export the timeline as an EDL (File > Export > Timeline, format EDL).
 3. **Denoise the selects:** `denoise_clip.py "E:\gig" --edl cut.edl` writes `E:\gig\denoised\<name>.mov`
    for each clip the edit uses. Each keeps the camera clip's full length, timecode and audio, so it

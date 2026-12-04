@@ -129,7 +129,7 @@ def probe(path):
     v = next(s for s in j["streams"] if s["codec_type"] == "video")
     tags = {**j.get("format", {}).get("tags", {}), **{k: x for s in j["streams"] for k, x in s.get("tags", {}).items()}}
     return {
-        "w": int(v["width"]), "h": int(v["height"]), "fps": v["r_frame_rate"],
+        "w": int(v["width"]), "h": int(v["height"]), "fps": v["r_frame_rate"], "pix_fmt": v.get("pix_fmt"),
         "range": "pc" if v.get("color_range") == "pc" else "tv",
         "frames": int(v["nb_frames"]) if str(v.get("nb_frames", "")).isdigit() else None,
         "timecode": tags.get("timecode"),
@@ -178,12 +178,37 @@ def stamp(a, segments=None):
             + (f", selects ({len(segments)} ranges)" if segments else "") + (f", {switches}" if switches else ""))
 
 
+def hw_decode(src, info, qsv=True):
+    """(input args, filter prefix) to decode the clip in hardware where that gives the same frames.
+
+    Mac: the media engine (VideoToolbox; bit-identical frames, about a sixth of the CPU time), ffmpeg
+    falling back to software if it can't. Windows, with qsv: Intel Quick Sync on the CPU's own
+    graphics, for the camera's 10-bit 4:2:2 HEVC, which Nvidia's decoder can't do. On an i5-13500
+    (UHD 770) the frames are bit-identical and 4K decodes to v210 at 110 fps against 77 in software,
+    at about half the CPU (2026-12-04). That halves the time of a proxy or a --no-denoise copy, which
+    wait on decoding; denoising doesn't, and there it was no faster (light 38 fps either way) or a
+    little slower (fast 37 against 39 fps), so it is used for denoising only with GIGDENOISE_QSV=1.
+    Quick Sync doesn't fall back by itself, so a one-frame trial decode decides, and software is used
+    if it fails (no Intel graphics, graphics off in the BIOS, no driver). GIGDENOISE_QSV=0 turns it off."""
+    if sys.platform == "darwin":
+        return ["-hwaccel", "videotoolbox"], ""
+    qsv = {"0": False, "1": True}.get(os.environ.get("GIGDENOISE_QSV"), qsv)
+    if sys.platform != "win32" or info.get("pix_fmt") != "yuv422p10le" or not qsv:
+        return [], ""
+    hw, vf = ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"], "hwdownload,format=y210le,"
+    ok = subprocess.run(["ffmpeg", "-v", "quiet", "-nostdin", *hw, "-i", str(src), "-map", "0:v:0", "-frames:v", "1",
+                         "-vf", vf + "format=yuv422p10le", "-f", "null", "-"],
+                        capture_output=True, creationflags=FF_PRIO).returncode == 0
+    return (hw, vf) if ok else ([], "")
+
+
 def convert_only(src, dst, info, a):
     ss, t = trim(a)
     rng = "" if info["range"] == "tv" else ",scale=in_range=pc:out_range=tv"
-    cmd = (["ffmpeg", "-v", "error", "-stats", "-y", *ss, "-i", str(src), *t, "-map", "0:v:0"]
+    hw, hvf = hw_decode(src, info)
+    cmd = (["ffmpeg", "-v", "error", "-stats", "-y", *hw, *ss, "-i", str(src), *t, "-map", "0:v:0"]
            + (["-map", "0:a?"] if info["audio"] else [])
-           + ["-vf", f"format=yuv422p10le{rng}", *codec_args(a.codec), *tail_args(info, a), str(dst)])
+           + ["-vf", f"{hvf}format=yuv422p10le{rng}", *codec_args(a.codec), *tail_args(info, a), str(dst)])
     subprocess.run(cmd, check=True)
 
 
@@ -192,9 +217,10 @@ def make_proxy(src, dst, info, a):
     from ffmpeg's fast encoder, with the camera's audio and timecode, so an edit made with it
     conforms to the camera clips (and to their denoised selects, see --edl)."""
     rng = "" if info["range"] == "tv" else ":in_range=pc:out_range=tv"
-    cmd = (["ffmpeg", "-v", "error", "-stats", "-nostdin", "-y", "-i", str(src), "-map", "0:v:0"]
+    hw, hvf = hw_decode(src, info)
+    cmd = (["ffmpeg", "-v", "error", "-stats", "-nostdin", "-y", *hw, "-i", str(src), "-map", "0:v:0"]
            + (["-map", "0:a?"] if info["audio"] else [])
-           + ["-vf", f"scale=1920:-2:flags=bicubic{rng},format=yuv422p10le",
+           + ["-vf", f"{hvf}scale=1920:-2:flags=bicubic{rng},format=yuv422p10le",
               "-c:v", "prores_aw", "-profile:v", "0", "-color_range", "tv", "-colorspace", "bt709",
               *tail_args(info, a), str(dst)])
     subprocess.run(cmd, check=True)
@@ -333,10 +359,9 @@ def denoise(src, dst, info, a, segments=None):
     fsize = (ny + 2 * nc) * 2                      # one yuv422p10le frame: Y, then U, then V
     ss, t = trim(a) if segments is None else ([], [])
     fn, fd = (int(x) for x in info["fps"].split("/"))
-    # On a Mac the media engine decodes the camera's 10-bit 4:2:2 HEVC (bit-identical frames, about a
-    # sixth of the CPU time), leaving the CPU and memory bandwidth to the GPU and the encoder; ffmpeg
-    # falls back to software if it can't.
-    hw = ["-hwaccel", "videotoolbox"] if sys.platform == "darwin" else []
+    # Hardware decoding where it gives the same frames (hw_decode); not Quick Sync unless asked for.
+    hw, hvf = hw_decode(src, info, qsv=False)
+    hvf = ["-vf", hvf.rstrip(",")] if hvf else []
     # Widths that are a multiple of 4 (1080p, 4K) go through the GPU as the camera's own 10-bit
     # 4:2:2 samples, a third of the bytes of float RGB and no CPU conversion; other widths as float
     # RGB, converted on the CPU. The samples come from ffmpeg as v210 (6 pixels in 16 bytes): a third
@@ -463,7 +488,7 @@ def denoise(src, dst, info, a, segments=None):
             seek = ["-ss", f"{(f - 0.5) * fd / fn:.6f}"] if f > 0 else []
             count = ["-frames:v", str(lead + n_out + tail)]
         dec, dec_out = decoder(["ffmpeg", "-v", "error", "-nostdin", *hw, *dthr, *seek, "-i", str(src), *count,
-                                "-map", "0:v:0", "-fps_mode", "passthrough", *raw_out, "-"])
+                                "-map", "0:v:0", "-fps_mode", "passthrough", *hvf, *raw_out, "-"])
         in_free = [threading.Semaphore(1), threading.Semaphore(1)]
         filled = queue.Queue()
 
