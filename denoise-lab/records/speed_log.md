@@ -1311,3 +1311,28 @@ at 83-94 % and the GPU calls stretched from 396 to about 510 ms (host copies com
 still GPU-bound (34.5 GPU-only vs 29 in the tool), fast partly. More GPU work on the PC only helps
 full and fast; medium and light need the decode off the CPU. The RTX 2070 SUPER's NVDEC can't decode
 HEVC 4:2:2; the i5-13500's UHD 770 can (Quick Sync), but its integrated graphics is off in the BIOS.
+
+### Hill climb on the fast preset, RTX 2070 SUPER (2026-12-04): plateau, nothing kept
+
+Measure: one 24-frame real 4K call (`chunk_10.npy`, 36 planar frames uploaded, no carry) with fast,
+min of 8 unprofiled calls, fast and full outputs checked bit for bit. Baseline 575-580 ms (41.5 fps on
+the card; spread about 2-3 ms). Profile: degrain 170, search level 0 146, upload 115, read-back 83,
+final_yuv 46, forward_yuv 31, blurs 29.
+
+| round | change | call (ms) | result |
+|---|---|---|---|
+| 1 | search workgroups (16x8 now) | 16x4 578, 32x4 581, 16x16 581, 32x8 583, 8x8 588 | 16x8 stays |
+| 2 | degrain strip width (32 cells now) | 48: 582, 64: 583, 24: 585, 16: 592, 8: 632 | 32 stays |
+| 3 | search with the polish compiled out | 579 vs 580 | no gain (not register-bound) |
+| 4 | `GIGDENOISE_DEGRAIN=px` (interleaved planes) | f32 878, f16 651; outputs differ | much slower here |
+| 5 | final_yuv: neighbouring threads convert neighbouring pixels | final_yuv 46.1 -> 43.6, call inside noise | identical, too small to keep |
+| 6 | degrain: one clamped index for the three planes | 578 vs 578 | the compiler already does it |
+| 7 | nbr8 stops once all four partial sums reach the best | 578-581 vs 578 | identical; warps rarely stop together |
+
+Diagnostics (outputs wrong): without the diamond steps the search takes 50 ms, so the nbr8 passes are
+about 97 of its 147; degrain's time follows the vectors (117-171 ms) through its sample sharing.
+
+The clip tool at fast spends about 650 ms per call in GPU calls against about 520 the card alone
+would need for its smaller v210 upload with the frame ring: the rest is the CPU, full with ffmpeg
+(see "Why light is no faster than medium"). So on this PC the next fast gain is decoding off the
+CPU (Quick Sync on the i5-13500's integrated graphics, off in the BIOS), not shader work.
