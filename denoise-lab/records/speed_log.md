@@ -1422,3 +1422,23 @@ prores_aw encoder is the limit there. So Quick Sync is now the default for denoi
 all of this: start-up (the first call alone is 1.5 s) is a large share of 480 frames, so speeds in the
 README's PC column are now from the whole clip. The threaded upload and hashes also run on the Mac
 (5 copy threads on an M1 Pro); not yet timed there. Tests pass.
+
+### `--preset auto`'s noise measurement on the PC: 20 s -> 4-8 s (2026-12-04)
+
+`lab/clip_noise.measure` on `gerry_80s.mov`: 20.5 s the first time in a process, 16.2 s after
+(cProfile). Of the 16.2: the C-Log3 curve (`clog3_decode`, both `10**x` branches worked out in
+float64 for all 150 million samples of six 4K frames) 7.3 s, the noise-equalising transform 2.7,
+DaVinci Intermediate encoding 2.6, ffmpeg decoding the six frames 1.7, the rest about 2. The first
+call also builds the reference on the model's synthetic noise, 5.3 s (mostly FFTs).
+
+- The curve now comes from a table of its value at each of the 65536 codes ffmpeg's rgb48 can give,
+  made with the same float32 input and float64 maths, so the result is the same bit for bit.
+- The two stretches decode at once, and the six frames go through the transforms on threads (6 with
+  24 GB of memory or more, else 3; `CLIP_NOISE_THREADS` overrides). Peak array memory: 3.7 GB with 3,
+  6.2 GB with 6 (tracemalloc, with the reference).
+- The reference builds in the background while the clip's frames are decoded and measured.
+
+Same result to the last digit (0.9406377618883617 on 108,995 blocks). Warm calls: 2 threads 6.9 s,
+3 threads 5.5, 6 threads 4.1; a fresh process 7-7.3 s. In the tool: "measured in 8 s" for the first
+clip, against about 20 before. Both test files pass. Not timed on the Mac (16 GB, so 3 threads).
+

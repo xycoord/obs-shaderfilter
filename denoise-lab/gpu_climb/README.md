@@ -233,7 +233,7 @@ each side. Mac 4K clip tool: 13 / 16 / 22 / 26 fps. Default unchanged. **On the 
 ## From the M1 Pro (2026-12-03, later): `--preset auto` and the Mac's chunk size
 
 - `lab/clip_noise.py` measures a clip's shadow noise against the noise model (about 11 s at 4K, on the
-  CPU), and `denoise_clip.py --preset auto` uses it: light at 0.75x or below, medium to 0.9x, fast
+  CPU; 4-8 s on the PC since 2026-12-04, see the speed log), and `denoise_clip.py --preset auto` uses it: light at 0.75x or below, medium to 0.9x, fast
   above, thresholds raised by the level above 1x (at most 2x). Python only, no shader change, so it
   should behave the same on the PC: after pulling, run `tests/test_clip_noise.py` and
   `tests/test_denoise_clip.py` (now also checks `--preset auto --noise 1.5`). Survey of 16 gig clips
