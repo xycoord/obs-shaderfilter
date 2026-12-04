@@ -1286,3 +1286,12 @@ Light on a 0.65x clip leaves less grain than full on a 1.13x clip. So `--preset 
 and uses fast when there is too little shadow to measure. It prints and stamps the level and the choice.
 `--noise X` skips the measurement; the clip test checks `--preset auto --noise 1.5` chunked against a
 whole-clip run with the same settings (identical).
+
+### Presets on the RTX 2070 SUPER PC (2026-12-04, after merging 240110e..7f16515)
+
+Clip tool on `gerry_80s.mov` (real 4K C-Log3, 20 s from 10 s in, 480 frames, prores-fast), one run each
+after a warm-up: full 29.0 fps (output md5 ...4b1a5c11, unchanged from before the merge), fast 34.1,
+medium 38.2, light 38.1, auto 35.2 (measured 0.94x in 20 s, chose fast; same output as fast).
+Medium and light tie. Light's timing: GPU 10.6 s of 13 s, waiting for decode 0.9 s and for the writer
+0.7 s, so the GPU is still the main cost; why tr 3 saves nothing over tr 4 here is not yet looked into.
+`tests/test_clip_noise.py` and `tests/test_denoise_clip.py` pass.

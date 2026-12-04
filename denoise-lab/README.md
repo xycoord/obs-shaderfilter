@@ -46,12 +46,12 @@ to try a short stretch first.
 For less noisy footage, or when time matters more than the last bit of noise, `--preset` trades
 some denoising for speed (measured on an M1 Pro on real 4K, 2026-12-03; `records/speed_log.md`):
 
-| `--preset` | what changes | 4K on the M1 Pro | noise removed |
-|---|---|---|---|
-| `full` (default) | nothing | about 13 fps | as tuned |
-| `fast` | a quicker motion search, same frames averaged | about 16 fps | within 0.1 dB of full |
-| `medium` | also 4 frames each side instead of 6 | about 22 fps | about 1 dB less |
-| `light` | also 3 frames each side | about 26 fps, faster than real time | about 1.75 dB less |
+| `--preset` | what changes | 4K on the M1 Pro | 4K on the PC | noise removed |
+|---|---|---|---|---|
+| `full` (default) | nothing | about 13 fps | about 29 fps | as tuned |
+| `fast` | a quicker motion search, same frames averaged | about 16 fps | about 34 fps | within 0.1 dB of full |
+| `medium` | also 4 frames each side instead of 6 | about 22 fps | about 38 fps | about 1 dB less |
+| `light` | also 3 frames each side | about 26 fps, faster than real time | about 38 fps | about 1.75 dB less |
 
 The lighter presets leave a little more grain in flat areas; none showed smearing or ghosting on
 moving detail. The preset is recorded in each file's comment tag.
@@ -64,6 +64,11 @@ strength; on a noisier clip the averaging's thresholds also rise with its noise 
 measured level and the choice are printed and recorded in the comment tag, e.g. `preset auto (noise
 0.66x, light)`. `--noise 1.3` gives the level instead of measuring it. A clip with too little dark
 background to measure gets `fast`.
+
+On the PC medium and light ran at the same speed (2026-12-04), so light removes less noise there
+for no time saved; the GPU was still most of the time (10.6 s of 13), and why light gains nothing
+there wasn't looked into. The measurement for
+`auto` took about 20 s per clip on the PC.
 
 What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 28 frames a second, faster
 than real time (a minute of 23.976 fps footage in under a minute; it was about 13 on 2026-12-01);
