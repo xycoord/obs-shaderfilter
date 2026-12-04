@@ -513,14 +513,32 @@ impl Gpu {
     fn write_v210_frame(&self, buf: &wgpu::Buffer, src: &ArrayView3<u32>, f: usize, g0: usize, g1: usize) {
         let (_, h, _) = src.dim();
         let rw = 4 * (g1 - g0);
-        let mut map = self.queue.write_buffer_with(buf, 0, std::num::NonZeroU64::new((4 * rw * h) as u64).unwrap())
+        let rb = 4 * rw;                                   // bytes a row
+        let mut map = self.queue.write_buffer_with(buf, 0, std::num::NonZeroU64::new((rb * h) as u64).unwrap())
             .expect("write_buffer_with");
-        for r in 0..h {
-            let row = src.slice(s![f, r, 4 * g0..4 * g1]);
-            let tmp: Vec<u32>;
-            let sl = match row.as_slice() { Some(sl) => sl, None => { tmp = row.iter().cloned().collect(); &tmp[..] } };
-            map.slice(4 * rw * r..4 * rw * (r + 1)).copy_from_slice(bytemuck::cast_slice(sl));
-        }
+        // Rows are copied by several threads (bands of rows, each into its own part of the mapping):
+        // in the clip tool, with ffmpeg decoding and encoding alongside, one thread took about 100 ms
+        // for a call's 24 new 4K frames (58 alone), all of it in the call's critical path.
+        let nth = copy_threads().min(h).max(1);
+        let band = h.div_ceil(nth);
+        let mut rest = map.slice(..);
+        std::thread::scope(|sc| {
+            let mut r0 = 0;
+            while r0 < h {
+                let r1 = (r0 + band).min(h);
+                let (part, tail) = rest.split_at((r1 - r0) * rb);
+                rest = tail;
+                let mut part = SendWrite(part);
+                let mut work = move || for r in r0..r1 {
+                    let row = src.slice(s![f, r, 4 * g0..4 * g1]);
+                    let tmp: Vec<u32>;
+                    let sl = match row.as_slice() { Some(sl) => sl, None => { tmp = row.iter().cloned().collect(); &tmp[..] } };
+                    part.get().slice(rb * (r - r0)..rb * (r - r0 + 1)).copy_from_slice(bytemuck::cast_slice(sl));
+                };
+                if nth == 1 { work() } else { sc.spawn(work); }
+                r0 = r1;
+            }
+        });
     }
 
     /// Copy frame `f` of 10-bit 4:2:2 planes (y [T][H][W], u and v [T][H][W/2], u16, rows contiguous)
@@ -588,6 +606,15 @@ fn libc_page() -> usize {
 
 /// Threads for copying results back into numpy: GIGDENOISE_COPY_THREADS, else half the logical
 /// CPUs (at most 8).
+/// A part of a write mapping handed to a copying thread. wgpu's WriteOnly<[u8]> is an exclusive
+/// borrow like &mut [u8], but its Send impl needs T: Sized, so a slice of it isn't Send.
+struct SendWrite<'a>(wgpu::WriteOnly<'a, [u8]>);
+// SAFETY: exclusive access to its own bytes, as with &mut [u8], which is Send.
+unsafe impl Send for SendWrite<'_> {}
+impl<'a> SendWrite<'a> {
+    fn get(&mut self) -> &mut wgpu::WriteOnly<'a, [u8]> { &mut self.0 }
+}
+
 fn copy_threads() -> usize {
     std::env::var("GIGDENOISE_COPY_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
         std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(1, 8)).unwrap_or(1)
@@ -881,7 +908,16 @@ pub fn run(
         let mut st = STORE.with(|s| s.borrow_mut().take())
             .filter(|st| st.key == (h, w, gpu.planes_px, gpu.half_px) && st.ring >= t_len)
             .unwrap_or_else(|| { drop_store(); FrameStore::new(gpu, h, w, ring) });
-        let hashes: Vec<u64> = (0..t_len).map(|f| frame_hash(&io, f)).collect();
+        // Frames hashed by several threads: one thread took about 25 ms a 4K call (more with ffmpeg
+        // busy alongside), in the call's critical path. Same hashes.
+        let mut hashes = vec![0u64; t_len];
+        {
+            let per_t = t_len.div_ceil(copy_threads().min(t_len).max(1));
+            let io = &io;
+            std::thread::scope(|sc| for (ci, ch) in hashes.chunks_mut(per_t).enumerate() {
+                sc.spawn(move || for (i, hv) in ch.iter_mut().enumerate() { *hv = frame_hash(io, ci * per_t + i); });
+            });
+        }
         let mut c = c.min(t_len).min(st.last_t);
         if (0..c).any(|i| st.hashes[(st.base + st.last_t - c + i) % st.ring] != hashes[i]) { c = 0; }
         let b0 = (st.base + st.last_t - c) % st.ring;     // slot of this call's frame 0
@@ -1055,17 +1091,33 @@ pub fn run(
             let view = slice.get_mapped_range().expect("map");
             let res = bytemuck::cast_slice::<u8, u16>(&view);
             let (n, c) = (oh * ow, ow / 2);
+            // Rows are copied by several threads, as for RGB below: in the clip tool, with ffmpeg
+            // decoding and encoding alongside, one thread copied a 4K frame in about 9 ms (70 ms
+            // alone for 24), longer than the card's work on the next frame, so the card waited.
+            let nth = copy_threads().min(oh).max(1);
+            let rows = oh.div_ceil(nth);
+            let put = |mut dst: numpy::ndarray::ArrayViewMut1<u16>, src: &[u16]| match dst.as_slice_mut() {
+                Some(d) => d.copy_from_slice(src),
+                None => dst.iter_mut().zip(src).for_each(|(d, s)| *d = *s),
+            };
             for ti in a..b {
                 let fo = (ti - a) * 2 * n;
-                for r in 0..oh {
-                    let put = |mut dst: numpy::ndarray::ArrayViewMut1<u16>, src: &[u16]| match dst.as_slice_mut() {
-                        Some(d) => d.copy_from_slice(src),
-                        None => dst.iter_mut().zip(src).for_each(|(d, s)| *d = *s),
-                    };
-                    put(oy.slice_mut(s![ti, r, ..]), &res[fo + r * ow..fo + (r + 1) * ow]);
-                    put(ou.slice_mut(s![ti, r, ..]), &res[fo + n + r * c..fo + n + (r + 1) * c]);
-                    put(ov.slice_mut(s![ti, r, ..]), &res[fo + n + n / 2 + r * c..fo + n + n / 2 + (r + 1) * c]);
-                }
+                let ax = numpy::ndarray::Axis(0);
+                let (mut fy, mut fu, mut fv) = (oy.index_axis_mut(ax, ti), ou.index_axis_mut(ax, ti), ov.index_axis_mut(ax, ti));
+                std::thread::scope(|sc| {
+                    let chunks = fy.axis_chunks_iter_mut(ax, rows).zip(fu.axis_chunks_iter_mut(ax, rows)).zip(fv.axis_chunks_iter_mut(ax, rows));
+                    for (ci, ((mut cy, mut cu), mut cv)) in chunks.enumerate() {
+                        let mut work = move || {
+                            for y in 0..cy.dim().0 {
+                                let r = ci * rows + y;
+                                put(cy.index_axis_mut(ax, y), &res[fo + r * ow..fo + (r + 1) * ow]);
+                                put(cu.index_axis_mut(ax, y), &res[fo + n + r * c..fo + n + (r + 1) * c]);
+                                put(cv.index_axis_mut(ax, y), &res[fo + n + n / 2 + r * c..fo + n + n / 2 + (r + 1) * c]);
+                            }
+                        };
+                        if nth == 1 { work() } else { sc.spawn(work); }
+                    }
+                });
             }
         } else if let Io::Rgb { out, .. } = io {
             let view = slice.get_mapped_range().expect("map");

@@ -1373,3 +1373,52 @@ Mac. Default denoise output unchanged (video md5 ...5239822d both ways). Tests p
 
 Next on the PC, if anything: why the tool's GPU call at light takes about 11 s per 480 frames against
 about 8 for the card alone (the v210/ring path against the planar measure).
+(Answered in the next section, which also makes Quick Sync the default for denoising.)
+
+### Why the clip tool's GPU calls were slower than the card alone (2026-12-04)
+
+Each call of a light run on `gerry_80s.mov`, timed from a wrapper: the first 1.5 s (shaders compiled,
+memory set up), the second 0.62 s, then about 470 ms, against 396 for the card-alone measure. Four
+of the tool's own calls, saved and replayed with nothing else running, took 381 ms (v210 input and the
+frame ring are, if anything, a little faster than the planar measure). The call in the middle of the
+run that came right after a pause, with ffmpeg stalled on a full pipe, took 384. So the extra time
+came from what runs alongside. Replayed with ffmpeg running flat out next to them: 387 ms alone, about
+440 with software decoding, 410-425 with the prores_aw encoder, about 490 with Quick Sync decoding
+(little CPU, much memory traffic). The profile showed which stages stretch: the card's own work barely
+(degrain 89 -> 97, search 70 -> 72), the host's copies a lot (read-back 84 -> 132 -> 229 ms, upload
+58 -> 71 -> 117). `GIGDENOISE_DBG` inside the tool: upload about 100 ms a call (58 alone), the copy out
+of the staging buffer 206-234 ms (70 alone), the wait for the card down to about 95.
+
+Three single-threaded CPU jobs in the call, each slowed by sharing the cores and memory with ffmpeg:
+- the read-back copy out of staging (24 4K frames as u16 planes, about 400 MB): one thread, about
+  1.8 GB/s in the tool. It runs while the card works on the next frame, so spreading it over threads
+  (as the RGB path already did) halved it but mostly moved the time into the wait for the card;
+- the v210 upload (`write_v210_frame`, 24 new frames, about 530 MB) into the mapped write buffer,
+  frame by frame between the forward transforms: now bands of rows on `copy_threads()` threads
+  (`SendWrite` wraps wgpu's `WriteOnly<[u8]>`, whose `Send` needs `T: Sized`);
+- the frame ring's hashes (every 8th row of all 30 frames, about 21 million words through one
+  multiply chain, about 25 ms a call alone): now frames split over threads, same hashes.
+
+With the three on threads (`copy_threads()`, 8 on the i5-13500; `GIGDENOISE_COPY_THREADS=1` gives the
+old behaviour) a light call in the tool takes about 383 ms against 451-462, fast about 552 against 594.
+Output identical at every preset (video md5 full ...90481497 whole clip, fast ...02d3262c, light
+...11f4769b over 20 s).
+
+The threads then changed what Quick Sync does: with the copies no longer queuing behind ffmpeg's
+memory traffic, decoding on the integrated graphics frees CPU that the encoder and the copies use.
+Whole clip (960 frames, two runs each, fps):
+
+| preset | before (1 copy thread, CPU decode) | threads, CPU decode | threads + Quick Sync |
+|---|---|---|---|
+| full | 30.2 / 30.3 | | 32.2 / 32.3 |
+| fast | 36.4 / 36.2 | 37.7 / 37.8 | 39.3 / 39.2 (38.9 / 39.1 again) |
+| medium | 41.8 / 40.1 | | 42.0 / 42.0 |
+| light | 40.9 / 40.6 | 39.6 / 39.4 | 42.3 / 39.5 (42.3 / 41.4 again) |
+
+Copy threads with Quick Sync: fast 8 -> 39.0, 4 -> 38.6, 2 -> 37.0; light 2, 4 and 8 all 41.4-43.0,
+so the default stays. At medium and light the main thread now waits 2-6 s on the writer: the
+prores_aw encoder is the limit there. So Quick Sync is now the default for denoising too
+(`GIGDENOISE_QSV=0` off), with the same one-frame trial and fallback. The tool's 20 s runs understate
+all of this: start-up (the first call alone is 1.5 s) is a large share of 480 frames, so speeds in the
+README's PC column are now from the whole clip. The threaded upload and hashes also run on the Mac
+(5 copy threads on an M1 Pro); not yet timed there. Tests pass.

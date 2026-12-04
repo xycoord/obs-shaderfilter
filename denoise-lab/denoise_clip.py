@@ -182,14 +182,14 @@ def hw_decode(src, info, qsv=True):
     """(input args, filter prefix) to decode the clip in hardware where that gives the same frames.
 
     Mac: the media engine (VideoToolbox; bit-identical frames, about a sixth of the CPU time), ffmpeg
-    falling back to software if it can't. Windows, with qsv: Intel Quick Sync on the CPU's own
-    graphics, for the camera's 10-bit 4:2:2 HEVC, which Nvidia's decoder can't do. On an i5-13500
-    (UHD 770) the frames are bit-identical and 4K decodes to v210 at 110 fps against 77 in software,
-    at about half the CPU (2026-12-04). That halves the time of a proxy or a --no-denoise copy, which
-    wait on decoding; denoising doesn't, and there it was no faster (light 38 fps either way) or a
-    little slower (fast 37 against 39 fps), so it is used for denoising only with GIGDENOISE_QSV=1.
+    falling back to software if it can't. Windows: Intel Quick Sync on the CPU's own graphics, for
+    the camera's 10-bit 4:2:2 HEVC, which Nvidia's decoder can't do. On an i5-13500 (UHD 770) the
+    frames are bit-identical and 4K decodes to v210 at 110 fps against 77 in software, at about half
+    the CPU (2026-12-04): proxies 1.85x and --no-denoise 1.45x faster, and with the GPU crate's
+    copies spread over threads, denoising a whole 4K clip full 30.2 -> 32.2, fast 37.8 -> 39.1 fps.
     Quick Sync doesn't fall back by itself, so a one-frame trial decode decides, and software is used
-    if it fails (no Intel graphics, graphics off in the BIOS, no driver). GIGDENOISE_QSV=0 turns it off."""
+    if it fails (no Intel graphics, graphics off in the BIOS, no driver). GIGDENOISE_QSV=0 turns it
+    off; qsv=False leaves it off unless GIGDENOISE_QSV=1."""
     if sys.platform == "darwin":
         return ["-hwaccel", "videotoolbox"], ""
     qsv = {"0": False, "1": True}.get(os.environ.get("GIGDENOISE_QSV"), qsv)
@@ -359,8 +359,9 @@ def denoise(src, dst, info, a, segments=None):
     fsize = (ny + 2 * nc) * 2                      # one yuv422p10le frame: Y, then U, then V
     ss, t = trim(a) if segments is None else ([], [])
     fn, fd = (int(x) for x in info["fps"].split("/"))
-    # Hardware decoding where it gives the same frames (hw_decode); not Quick Sync unless asked for.
-    hw, hvf = hw_decode(src, info, qsv=False)
+    # Hardware decoding where it gives the same frames (hw_decode), leaving the CPU to the encoder and
+    # to the copies to and from the card.
+    hw, hvf = hw_decode(src, info)
     hvf = ["-vf", hvf.rstrip(",")] if hvf else []
     # Widths that are a multiple of 4 (1080p, 4K) go through the GPU as the camera's own 10-bit
     # 4:2:2 samples, a third of the bytes of float RGB and no CPU conversion; other widths as float

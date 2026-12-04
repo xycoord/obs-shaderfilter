@@ -17,9 +17,9 @@ hardware encoder.
 
 - **Windows:** free Resolve on Windows can't open the camera's 10-bit 4:2:2 HEVC, but it can open
   these, so this also replaces any separate "make it editable" transcode. `--no-denoise` does just
-  that conversion, faster. Proxies and `--no-denoise` decode on the CPU's Intel graphics (Quick
-  Sync) where it can, which gives the same frames in about half the time; denoising doesn't use it,
-  as it was no faster there (`GIGDENOISE_QSV=1` turns it on, `GIGDENOISE_QSV=0` off everywhere).
+  that conversion, faster. The tool decodes the camera files on the CPU's Intel graphics (Quick
+  Sync) where it can: the same frames, proxies and `--no-denoise` about 1.5-1.85x faster, denoising
+  about 4-7 % (it falls back to the CPU by itself; `GIGDENOISE_QSV=0` turns it off).
 - **macOS:** free Resolve opens the camera files itself, so the tool is only for denoising. ProRes
   is written on the Mac's hardware encoder where ffmpeg has `prores_videotoolbox`.
 
@@ -47,14 +47,15 @@ clip's strength suits its noise; typed commands default to `--preset full`. Resu
 to try a short stretch first.
 
 For less noisy footage, or when time matters more than the last bit of noise, `--preset` trades
-some denoising for speed (measured on an M1 Pro on real 4K, 2026-12-03; `records/speed_log.md`):
+some denoising for speed (real 4K: on an M1 Pro 2026-12-03, on the PC a whole 40 s clip 2026-12-04;
+`records/speed_log.md`):
 
 | `--preset` | what changes | 4K on the M1 Pro | 4K on the PC | noise removed |
 |---|---|---|---|---|
-| `full` (default) | nothing | about 13 fps | about 29 fps | as tuned |
-| `fast` | a quicker motion search, same frames averaged | about 16 fps | about 34 fps | within 0.1 dB of full |
-| `medium` | also 4 frames each side instead of 6 | about 22 fps | about 38 fps | about 1 dB less |
-| `light` | also 3 frames each side | about 26 fps, faster than real time | about 38 fps | about 1.75 dB less |
+| `full` (default) | nothing | about 13 fps | about 32 fps | as tuned |
+| `fast` | a quicker motion search, same frames averaged | about 16 fps | about 39 fps | within 0.1 dB of full |
+| `medium` | also 4 frames each side instead of 6 | about 22 fps | about 42 fps | about 1 dB less |
+| `light` | also 3 frames each side | about 26 fps, faster than real time | about 42 fps | about 1.75 dB less |
 
 The lighter presets leave a little more grain in flat areas; none showed smearing or ghosting on
 moving detail. The preset is recorded in each file's comment tag.
