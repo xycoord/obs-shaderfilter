@@ -1295,3 +1295,19 @@ medium 38.2, light 38.1, auto 35.2 (measured 0.94x in 20 s, chose fast; same out
 Medium and light tie. Light's timing: GPU 10.6 s of 13 s, waiting for decode 0.9 s and for the writer
 0.7 s, so the GPU is still the main cost; why tr 3 saves nothing over tr 4 here is not yet looked into.
 `tests/test_clip_noise.py` and `tests/test_denoise_clip.py` pass.
+
+### Why light is no faster than medium on the PC (2026-12-04)
+
+One 24-frame 4K call on the real chunk (`chunk_10.npy`, with each preset's own context frames), GPU
+alone, unprofiled, min of 4: full 696 ms (34.5 fps), fast 573 (41.9), medium 455 (52.7), light 396
+(60.6). So light is 13 % faster than medium on the card. Profiled (ms): search 259 / 145 / 95 / 70,
+degrain 177 / 171 / 114 / 88; the rest barely moves with the preset: host upload 96-114, host read
+82-84, final_yuv 46, forward_yuv 26-31, blurs 28.
+
+The clip tool caps both at about 38 fps because the CPU is full: on `gerry_80s.mov` (20 s) ffmpeg
+alone decodes to v210 at 78.6 fps and decodes plus encodes prores_aw at 54.1 fps, i.e. about
+12.7 ms of the whole i5-13500 per frame decoding and 5.8 ms encoding. During a light run the CPU sat
+at 83-94 % and the GPU calls stretched from 396 to about 510 ms (host copies competing). Full is
+still GPU-bound (34.5 GPU-only vs 29 in the tool), fast partly. More GPU work on the PC only helps
+full and fast; medium and light need the decode off the CPU. The RTX 2070 SUPER's NVDEC can't decode
+HEVC 4:2:2; the i5-13500's UHD 770 can (Quick Sync), but its integrated graphics is off in the BIOS.
