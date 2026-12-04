@@ -215,6 +215,9 @@ after the M1 Pro's" on). What touches Metal, and what to check there:
   counts as `--edl`, so selects work by drag and drop. **On the Mac:** pull (no rebuild needed),
   then double-click `denoise_clip.command` once to check it opens and finds ffmpeg; if macOS says
   it can't be opened, right-click > Open once, or `chmod +x denoise_clip.command`.
+- **Shortcuts use `--preset auto` (PC, 2026-12-04, at the user's request):** `denoise_clip.bat` and
+  `denoise_clip.command` pass it before the user's arguments, so a later `--preset` still wins.
+  If the Mac had a local launcher change doing the same, the committed one now replaces it.
 
 ## From the M1 Pro (2026-12-03): presets that trade denoising for speed (Logan's idea)
 

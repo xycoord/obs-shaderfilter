@@ -38,7 +38,8 @@ Use, from this folder:
 
 Pass several clips or a whole folder at once. Without typing: on Windows drag clips or a folder
 onto `denoise_clip.bat`; on a Mac double-click `denoise_clip.command`, drag them into the Terminal
-window it opens and press Return. Results go next to each clip as `<name>_dn.mov` (`<name>_conv.mov` with
+window it opens and press Return. The shortcuts denoise with `--preset auto` (below), so each
+clip's strength suits its noise; typed commands default to `--preset full`. Results go next to each clip as `<name>_dn.mov` (`<name>_conv.mov` with
 `--no-denoise`); existing results are skipped unless you pass `--overwrite`. Other options:
 `--out FOLDER`, `--codec prores-fast|prores-lt|prores|prores-hq|dnxhr`, and `--start`/`--seconds`
 to try a short stretch first.
