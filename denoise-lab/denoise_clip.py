@@ -50,7 +50,7 @@ PRESETS = {
 PARAMS = {k: v for k, v in PRESETS["full"].items() if k != "tr"}
 
 # --preset auto: measure each clip's noise (lab/clip_noise.py: its shadow noise relative to the noise
-# model the denoiser was tuned on; about 10 s a clip at 4K) and pick the strength from it. Across 16
+# model the denoiser was tuned on; about 4-8 s a clip at 4K on the PC) and pick the strength from it. Across 16
 # R50 V gig clips it ranged from 0.65 to 1.7. A clip at or below 0.75 gets light, up to 0.9 medium, and
 # otherwise fast: on real 4K windows, light on a 0.65 clip leaves less grain in flat areas than full
 # strength does on a clip at the model's level (0.40-0.42 against 0.46 codes). Above 1 the averaging's

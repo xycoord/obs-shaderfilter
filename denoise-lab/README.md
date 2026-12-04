@@ -69,15 +69,16 @@ measured level and the choice are printed and recorded in the comment tag, e.g. 
 0.66x, light)`. `--noise 1.3` gives the level instead of measuring it. A clip with too little dark
 background to measure gets `fast`.
 
-On the PC medium and light ran at the same speed (2026-12-04), so light removes less noise there
-for no time saved; the GPU was still most of the time (10.6 s of 13), and why light gains nothing
-there wasn't looked into. The measurement for
-`auto` took about 20 s per clip on the PC.
+On the PC medium and light run at the same speed (about 42 fps on a whole clip, 2026-12-04): there
+the ProRes encoder is the limit, so light removes less noise for no time saved. The measurement for
+`auto` takes about 8 s for the first clip of a run on the PC and about 4 s for each one after (it
+was about 20 s before 2026-12-04).
 
-What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 28 frames a second, faster
-than real time (a minute of 23.976 fps footage in under a minute; it was about 13 on 2026-12-01);
-1080p several times faster. At 4K the GPU denoise is the limit: about 90 % of the time is spent in
-GPU calls, with decoding and encoding running alongside on the CPU. On an M1 Pro MacBook (16 GB), 4K is about
+What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 32 frames a second on a
+whole clip, faster than real time (a minute of 23.976 fps footage in about 45 s; it was about 13 on
+2026-12-01); 1080p several times faster. At 4K the GPU denoise is the limit at full and fast: about
+95 % of the time is spent in GPU calls, with decoding on the CPU's Intel graphics and encoding on the
+CPU running alongside. On an M1 Pro MacBook (16 GB), 4K is about
 13 frames a second (2026-12-02). The camera's samples go to the GPU as they are and
 come back as the editing codec's, so the CPU only decodes and encodes. The denoised picture
 matches what `gpu_blend_yuv` gives for the whole clip at once, frame for frame

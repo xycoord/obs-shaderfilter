@@ -3,7 +3,7 @@
 The denoiser's thresholds are set in units of the camera's noise as testset/noise_model.json gives
 it, fitted on one gig's footage. Other gigs differ (ISO, light): across 16 R50 V clips from different
 gigs the luma noise in the shadows ranged from about 0.65x to 1.7x the model's (records/speed_log.md,
-2026-12-03). measure() estimates that factor for a clip in about 10 s at 4K:
+2026-12-03). measure() estimates that factor for a clip in about 4-7 s at 4K on the PC:
 
 * 6 frames (3 at 30 % and 3 at 70 % of the clip) go through the denoiser's own colour and
   noise-equalising transforms, where the model's noise has unit strength at every brightness;
@@ -21,6 +21,7 @@ to choose settings with margin, not as an exact number.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -74,26 +75,66 @@ def reference():
 
 
 def _frames(path, seconds, n, color_range):
-    """n frames from `seconds` in, as C-Log3 / Cinema Gamut RGB floats (as lab.video_io decodes them)."""
+    """n frames from `seconds` in, as C-Log3 / Cinema Gamut RGB 16-bit codes (as lab.video_io decodes
+    them, before scaling to 0..1)."""
     probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
                             "-of", "csv=p=0", str(path)], capture_output=True, text=True, check=True).stdout
     w, h = (int(x) for x in probe.strip().split(",")[:2])
     vf = (f"scale=in_color_matrix=bt709:in_range={color_range}:out_range=pc"
           ":flags=accurate_rnd+full_chroma_int+bicubic,format=rgb48le")
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{seconds:.3f}", "-i", str(path), "-vf", vf,
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{seconds:.3f}", "-i", str(path), "-vf", vf,
                           "-frames:v", str(n), "-f", "rawvideo", "-pix_fmt", "rgb48le", "-"],
                          capture_output=True, check=True).stdout
-    return np.frombuffer(raw, "<u2").reshape(-1, h, w, 3).astype(np.float32) / 65535.0
+    return np.frombuffer(raw, "<u2").reshape(-1, h, w, 3)
+
+
+_lut = None
+
+
+def _to_dwgdi(codes: np.ndarray) -> np.ndarray:
+    """16-bit C-Log3 / Cinema Gamut codes -> DWG/DI, as colour_pipeline.clog3cg_to_dwgdi(codes / 65535)
+    gives it, bit for bit: the C-Log3 curve comes from a table of its value at each of the 65536 codes
+    (the same float32 input and float64 maths), which is about 25 times faster than evaluating both of
+    its branches for every sample."""
+    global _lut
+    if _lut is None:
+        _lut = cp.clog3_decode(np.arange(65536, dtype=np.uint16).astype(np.float32) / 65535.0)
+    return cp.di_encode(cp.apply_matrix(_lut[codes], cp.M_CG_TO_DWG)).astype(np.float32)
+
+
+def _memory_gb() -> float:
+    """The machine's memory in GB (0 if unknown)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
+                            ("avail", ctypes.c_ulonglong), ("pt", ctypes.c_ulonglong), ("pa", ctypes.c_ulonglong),
+                            ("vt", ctypes.c_ulonglong), ("va", ctypes.c_ulonglong), ("ve", ctypes.c_ulonglong)]
+            m = MS(); m.len = ctypes.sizeof(MS)
+            return m.total / 2**30 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else 0.0
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
+    except (OSError, ValueError, AttributeError):
+        return 0.0
 
 
 def measure(path, duration: float, color_range: str = "pc", positions=(0.3, 0.7), n=3):
     """(factor, shadow blocks): the clip's luma noise relative to the model's, or (None, blocks) when
     the clip has too little shadow to measure (fewer than MIN_BLOCKS blocks)."""
-    lv, sg = [], []
-    for f in positions:
-        for fr in _frames(path, duration * f, n, color_range):
-            a, b = _blocks(cp.clog3cg_to_dwgdi(fr))
-            lv.append(a); sg.append(b)
+    # The two stretches decode at the same time, and frames go through the transforms several at a
+    # time (numpy and scipy let go of Python's lock in their loops); the result is the same as one at
+    # a time. At 4K on an i5-13500 a measurement took 5.5 s with 3 at a time and 4.1 with all 6, but
+    # peak memory went from 3.7 to 6.2 GB (with the reference), so 6 only with 24 GB or more.
+    from concurrent.futures import ThreadPoolExecutor
+    nw = int(os.environ.get("CLIP_NOISE_THREADS", 6 if _memory_gb() >= 24 else 3))
+    with ThreadPoolExecutor(1) as bg:
+        ref = bg.submit(reference)       # the first call builds it (about 5 s), alongside the clip's frames
+        with ThreadPoolExecutor(len(positions)) as ex:
+            frames = [fr for fs in ex.map(lambda f: _frames(path, duration * f, n, color_range), positions) for fr in fs]
+        with ThreadPoolExecutor(nw) as ex:
+            lv, sg = zip(*ex.map(lambda fr: _blocks(_to_dwgdi(fr)), frames))
+        ref.result()
     got, cnt = _bands(np.concatenate(lv), np.concatenate(sg))
     ok = ~np.isnan(got)
     if cnt[ok].sum() < MIN_BLOCKS:
