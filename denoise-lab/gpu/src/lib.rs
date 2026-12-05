@@ -233,6 +233,7 @@ impl Gpu {
             // than 8x8 on an RTX 2070 SUPER and 2-3 % on an M1 Pro; 8x8 was best on Intel Arc 130V.
             // GIGDENOISE_WG_<stage>="x,y" overrides, for measuring.
             let nv = info.vendor == 0x10de;
+            let intel = info.vendor == 0x8086;
             let shape: (u32, u32) = std::env::var(format!("GIGDENOISE_WG_{name}")).ok()
                 .and_then(|v| { let (a, b) = v.split_once(',')?; Some((a.parse().ok()?, b.parse().ok()?)) })
                 .unwrap_or(match name {
@@ -268,7 +269,7 @@ impl Gpu {
             // RTX 2070 SUPER a one-tile 4K chunk's averaging took 271 ms row by row, 182 in strips of
             // 32 (12: 205, 16: 192, 24: 186, 64: 194), same output. Untried elsewhere.
             // GIGDENOISE_STRIP overrides (0 = row by row).
-            let no_seen = std::env::var("GIGDENOISE_SEEN").map(|v| v == "0").unwrap_or(metal || nv);
+            let no_seen = std::env::var("GIGDENOISE_SEEN").map(|v| v == "0").unwrap_or(metal || nv || intel);
             let strip: u32 = std::env::var("GIGDENOISE_STRIP").ok().and_then(|v| v.parse().ok()).unwrap_or(if nv { 32 } else { 0 });
             let desc = wgpu::ShaderModuleDescriptor {
                 label: Some(name),
