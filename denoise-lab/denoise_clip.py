@@ -426,8 +426,11 @@ def denoise(src, dst, info, a, segments=None):
     # prores-fast is coded on the GPU, bit for bit what ffmpeg's prores_aw writes (gpu/src/prores.rs):
     # only each frame's packet comes back from the card (about 1.5 MB at 4K, not 33 MB of planes), no
     # CPU encoder runs, and ffmpeg only copies the packets into the .mov. GIGDENOISE_GPU_PRORES=0: CPU.
+    # Not on a Mac by default (GIGDENOISE_GPU_PRORES=1 turns it on): there the GPU is the limit and
+    # read-back is free (shared memory), so it only adds work to the card. M1 Pro, 20 s of real 4K at
+    # --preset light, --codec prores-fast: 11.2 fps on the GPU against 27.1 with prores_aw (2026-12-05).
     gpu_pr = (a.codec == "prores-fast" and v210 and hasattr(g, "prores_encode")
-              and os.environ.get("GIGDENOISE_GPU_PRORES", "1") != "0")
+              and os.environ.get("GIGDENOISE_GPU_PRORES", "0" if sys.platform == "darwin" else "1") != "0")
     # (GIGDENOISE_DEC_THREADS / GIGDENOISE_ENC_THREADS cap ffmpeg's threads, for measuring)
     dthr = ["-threads", os.environ["GIGDENOISE_DEC_THREADS"]] if os.environ.get("GIGDENOISE_DEC_THREADS") else []
     ethr = ["-threads", os.environ["GIGDENOISE_ENC_THREADS"]] if os.environ.get("GIGDENOISE_ENC_THREADS") else []
@@ -437,12 +440,16 @@ def denoise(src, dst, info, a, segments=None):
     # -nostdin: without it ffmpeg also polls its standard input for keys, and now and then quit
     # early (exit code 0) partway through a clip, so writing to it failed with OSError 22 (2026-12-02).
     # (with GPU ProRes the frames come as packets in Matroska, copied; setts gives frame n the time
-    # n * fd / fn, as the raw input's -r does, so the .mov's timing is the same)
+    # n * fd / fn, as the raw input's -r does, so the .mov's timing is the same. -time_base:v too:
+    # Homebrew's ffmpeg 9.1 kept the Matroska input's millisecond time base for the copied stream and
+    # read setts's n * fd as milliseconds, so a 3 s clip came out 72 s long at 1000/1001 fps; with it
+    # the packets and timing match prores_aw's there as well, 2026-12-05)
     a.gpu_prores = gpu_pr                          # (for the output's comment tag)
     v_in = (["-f", "matroska", "-i", "-"] if gpu_pr else
             ["-f", "rawvideo", "-pix_fmt", "yuv422p10le", "-color_range", "tv", "-colorspace", "bt709",
              "-s", f"{w}x{h}", "-r", info["fps"], "-i", "-"])
-    v_codec = (["-c:v", "copy", "-tag:v", "apcn", "-bsf:v", f"setts=ts=N*{fd}:duration={fd}:time_base=1/{fn}"]
+    v_codec = (["-c:v", "copy", "-tag:v", "apcn", "-bsf:v", f"setts=ts=N*{fd}:duration={fd}:time_base=1/{fn}",
+                "-time_base:v", f"1/{fn}"]
                if gpu_pr else [*codec_args(a.codec), *ethr])
     enc = subprocess.Popen(["ffmpeg", "-v", "error", "-nostdin", "-y", *v_in, *ss, "-i", str(src), *t, "-map", "0:v"]
                            + (["-map", "1:a?"] if info["audio"] and a.codec != "raw" else [])

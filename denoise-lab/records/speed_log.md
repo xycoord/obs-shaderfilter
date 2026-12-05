@@ -1527,3 +1527,35 @@ copied video packets depends on timing, so whole-file checksums differ; the CPU-
 file repeats exactly. `-max_interleave_delta 0` still gave three different files in six runs, and cost about
 1 % (39.8 against 40.2), so it isn't used. Compare runs by stream (`ffmpeg -i x.mov -map 0:v -c copy
 -f md5 -`), not by file.
+
+### The PC's 4 December work on the M1 Pro (2026-12-05)
+
+Merged 4d83afd..1a4840a (threaded host copies, early device open, bigger decoder pipe, faster noise
+measurement, GPU ProRes). Default output unchanged; both test files pass after one fix:
+
+- **GPU ProRes timing on Homebrew's ffmpeg 9.1.** The GPU encoder's packets were identical to
+  `prores_aw`'s on Metal, but the .mov came out 24 times too long (3 s clip, 72 s at 1000/1001 fps):
+  this ffmpeg kept the Matroska input's millisecond time base for the copied stream and read setts's
+  `N*1001` as milliseconds. `-time_base:v 1/fn` on the output fixes it (packets, timing and streams
+  then match `prores_aw`'s, whole clip and selects). The PC's ffmpeg was already right; the option
+  states what it did.
+- **GPU ProRes is off by default on a Mac** (`GIGDENOISE_GPU_PRORES=1` turns it on). 20 s of real 4K
+  at `--preset light`, `--codec prores-fast`: 11.2 / 11.3 fps on the GPU against 27.1 / 27.1 with
+  `prores_aw` on the CPU. The Mac's GPU is the limit and read-back costs nothing there (shared
+  memory), so moving the encoder onto it only adds work. The Mac's default codec (ProRes 422 LT on
+  VideoToolbox) was never affected; `prores_aw` on the CPU runs about as fast as it (27.1 against
+  27.4-27.8 at light).
+
+Clip tool, 20 s of real 4K (`V_0006C002`, 60 s in; a different clip from 2026-12-03's, so compare
+within a row), ProRes LT on VideoToolbox, two rounds alternated, fps:
+
+| preset | merged | `GIGDENOISE_COPY_THREADS=1` (single-threaded copies, as before) | peak memory |
+|---|---|---|---|
+| full | 14.0, 13.5 | 12.9, 13.3 | 5.3 GB |
+| fast | 19.4, 18.5 | 18.3, 18.0 | 5.3 GB |
+| medium | 24.2, 24.3 | 22.7, 23.3 | 4.6 GB |
+| light | 27.8, 27.4 | 26.4, 26.2 | 4.3 GB |
+
+The threaded copies (v210 upload and frame-ring hashes; the Mac has no read-back) give 2-7 % here
+too. Medium is now faster than real time on this clip. `--preset auto`'s noise measurement: 3.0 and
+3.6 s on this 4K clip (3 threads on a 16 GB Mac), against about 11 s before; same level (0.849x).

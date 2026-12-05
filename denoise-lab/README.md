@@ -14,7 +14,8 @@ It writes 10-bit 4:2:2 ProRes 422 `.mov` files: on Windows `--codec prores-fast`
 per minute of 4K, slightly better luma and slightly worse chroma fidelity than `prores_ks`'s LT),
 bit for bit what ffmpeg's fast `prores_aw` encoder writes but coded on the GPU as each frame is
 denoised (`GIGDENOISE_GPU_PRORES=0` uses `prores_aw` on the CPU instead, same video); on a Mac ProRes
-422 LT from the hardware encoder.
+422 LT from the hardware encoder. (On a Mac `--codec prores-fast` uses `prores_aw` on the CPU: coding
+it on the M1 Pro's GPU was less than half as fast, since there the GPU is already the limit.)
 
 - **Windows:** free Resolve on Windows can't open the camera's 10-bit 4:2:2 HEVC, but it can open
   these, so this also replaces any separate "make it editable" transcode. `--no-denoise` does just
@@ -48,20 +49,20 @@ clip's strength suits its noise; typed commands default to `--preset full`. Resu
 to try a short stretch first.
 
 For less noisy footage, or when time matters more than the last bit of noise, `--preset` trades
-some denoising for speed (real 4K: on an M1 Pro 2026-12-03, on the PC a whole 40 s clip 2026-12-04;
+some denoising for speed (real 4K: on an M1 Pro 20 s of a gig clip 2026-12-05, on the PC a whole 40 s clip 2026-12-04;
 `records/speed_log.md`):
 
 | `--preset` | what changes | 4K on the M1 Pro | 4K on the PC | noise removed |
 |---|---|---|---|---|
-| `full` (default) | nothing | about 13 fps | about 33 fps | as tuned |
-| `fast` | a quicker motion search, same frames averaged | about 16 fps | about 40 fps | within 0.1 dB of full |
-| `medium` | also 4 frames each side instead of 6 | about 22 fps | about 49 fps | about 1 dB less |
-| `light` | also 3 frames each side | about 26 fps, faster than real time | about 54 fps | about 1.75 dB less |
+| `full` (default) | nothing | about 14 fps | about 33 fps | as tuned |
+| `fast` | a quicker motion search, same frames averaged | about 19 fps | about 40 fps | within 0.1 dB of full |
+| `medium` | also 4 frames each side instead of 6 | about 24 fps, faster than real time | about 49 fps | about 1 dB less |
+| `light` | also 3 frames each side | about 28 fps | about 54 fps | about 1.75 dB less |
 
 The lighter presets leave a little more grain in flat areas; none showed smearing or ghosting on
 moving detail. The preset is recorded in each file's comment tag.
 
-`--preset auto` measures each clip's noise first (about 10 s a clip at 4K) and picks for it. Gigs
+`--preset auto` measures each clip's noise first (a few seconds a clip at 4K) and picks for it. Gigs
 differ: across 16 R50 V clips from different gigs the shadows' noise ranged from about 0.65x to 1.7x
 what the denoiser was tuned on. A clip at 0.75x or below gets `light`, up to 0.9x `medium`, otherwise
 `fast`, so cleaner footage is denoised faster while ending up no grainier than a typical clip at full
@@ -72,14 +73,14 @@ background to measure gets `fast`.
 
 On the PC the ProRes encoder used to cap medium and light at about 42 fps; since it runs on the GPU
 (evening of 2026-12-04) they are about 49 and 54. The measurement for `auto` takes about 8 s for the first clip of a run on the PC and about 4 s for each one after (it
-was about 20 s before 2026-12-04).
+was about 20 s before 2026-12-04); on the M1 Pro about 3-4 s (11 s before).
 
 What to expect on the RTX 2070 SUPER PC (i5-13500): 4K denoising about 33 frames a second on a
 whole clip, faster than real time (a minute of 23.976 fps footage in about 44 s; it was about 13 on
 2026-12-01); 1080p several times faster. At 4K the GPU is the limit at every preset: about 95 % of
 the time is spent in GPU calls (denoising and ProRes coding), with decoding on the CPU's Intel
 graphics running alongside. On an M1 Pro MacBook (16 GB), 4K is about
-13 frames a second (2026-12-02). The camera's samples go to the GPU as they are and
+14 frames a second at full strength (2026-12-05). The camera's samples go to the GPU as they are and
 come back as the editing codec's, so the CPU only decodes and encodes. The denoised picture
 matches what `gpu_blend_yuv` gives for the whole clip at once, frame for frame
 (`tests/test_denoise_clip.py`).
