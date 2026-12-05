@@ -196,12 +196,12 @@ impl Gpu {
         let planes_px = std::env::var("GIGDENOISE_DEGRAIN").map(|v| v == "px").unwrap_or(info.backend == wgpu::Backend::Metal);
         let half_px = planes_px && std::env::var("GIGDENOISE_HALF").map(|v| v != "0").unwrap_or(true);
         // Blurs: blur_win.wgsl (and blur4.wgsl, see run()) on Metal, where they took blur + hp2 from
-        // 62 to 22 ms on an M1 Pro with the same output, and on Nvidia, where they beat blur.wgsl's
-        // workgroup-memory strip (RTX 2070 SUPER: 12.4 -> 7.5 ms at 1080p, 45 -> 22 ms at 4K, same
-        // output); blur.wgsl elsewhere (Intel untried).
+        // 62 to 22 ms on an M1 Pro with the same output, on Nvidia (RTX 2070 SUPER: 12.4 -> 7.5 ms at
+        // 1080p, 45 -> 22 ms at 4K), and on Intel (Arc 130V: 274 -> 63 ms at 4K, 4K clip tool fast
+        // 5.90-6.03 -> 6.45-6.66 fps, same output); blur.wgsl elsewhere.
         // GIGDENOISE_BLUR=win/plain overrides. GIGDENOISE_BLUR_N sets blur_win's outputs per thread,
         // for measuring variants loaded with GIGDENOISE_WGSL_DIR (blur_win.wgsl is written for 4).
-        let blur_win = std::env::var("GIGDENOISE_BLUR").map(|v| v == "win").unwrap_or(info.backend == wgpu::Backend::Metal || info.vendor == 0x10de);
+        let blur_win = std::env::var("GIGDENOISE_BLUR").map(|v| v == "win").unwrap_or(info.backend == wgpu::Backend::Metal || info.vendor == 0x10de || info.vendor == 0x8086);
         let blur_n: u32 = if blur_win { std::env::var("GIGDENOISE_BLUR_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4).max(1) } else { 1 };
         // The output conversion's inverse-table look-ups as one 8-byte read of a pair of entries
         // (final_yuv.wgsl inv_pair): on an M1 Pro the look-ups were half its time, and pairs took a
