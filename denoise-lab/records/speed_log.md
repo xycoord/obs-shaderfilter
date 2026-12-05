@@ -1559,3 +1559,44 @@ within a row), ProRes LT on VideoToolbox, two rounds alternated, fps:
 The threaded copies (v210 upload and frame-ring hashes; the Mac has no read-back) give 2-7 % here
 too. Medium is now faster than real time on this clip. `--preset auto`'s noise measurement: 3.0 and
 3.6 s on this 4K clip (3 threads on a 16 GB Mac), against about 11 s before; same level (0.849x).
+
+### Mac: input frames used in place, output conversion written out (2026-12-05, M1 Pro)
+
+Where an M1 Pro's 4K clip-tool call goes now (`GIGDENOISE_PROFILE`, one real call per preset, ms
+per output frame): full search 43, averaging 17, input copy 8, output conversion 6, input
+conversion 5.5, blurs 3.5; light search 10, averaging 9.5, input copy 6, output conversion 6,
+input conversion 4, blurs 3.5. The main thread spends about 95 % of a run in GPU calls, so only
+GPU-side work matters. Bench: 18 v210 frames of `V_0006C002` (60 s in), `--preset light`, 12 kept,
+median of 5, output against a saved run.
+
+- **v210 frames used in place.** The v210 path copied each frame into a one-frame buffer on the main
+  thread (about 4 ms a 4K frame), then transformed it, so the GPU waited for every copy. On Metal the
+  call's frames are now wrapped in place (`newBufferWithBytesNoCopy`, as the float path already was)
+  and transformed in one dispatch: `forward_yuv.wgsl` reads frame t at `in_sx + t * in_st` (both 0
+  when copied, so other GPUs read the same words). Input copy 105 ms -> 0 a call, input conversion
+  50 -> 34 ms (one dispatch instead of 18). Same output. `GIGDENOISE_IMPORT=0` copies as before.
+- **Output conversion without indexed arrays.** Ablations of `final_yuv.wgsl` (12 frames, 71 ms):
+  without the C-Log3 curve 67, without reading the averaged planes 54, with only its writes 5,
+  without the inverse-table look-ups 33.5. Written out plane by plane (no arrays indexed in loops,
+  which Metal keeps in slow per-thread memory) it took 64 ms, and with each look-up reading its two
+  neighbouring table entries as one 8-byte pair (Metal binds the table as pairs, `GIGDENOISE_ITAB2`)
+  59-60. Pairs alone, with the loops, gave nothing (73.6). Output: 23 samples of 199 million differ
+  by 1 code (the compiler rounds the rewritten sums slightly differently). Applies on every GPU; the
+  pairs are Metal only. The PC should check its output and speed after merging.
+- Tried and not kept: the same rewrite of `forward_yuv.wgsl`'s table loop (34 -> 28.5 ms, but 4
+  codes in 0.002 % of samples after denoising), so the input conversion keeps its loop and its
+  output is unchanged.
+
+Clip tool, 20 s of real 4K, old (`GIGDENOISE_IMPORT=0 GIGDENOISE_ITAB2=0` and the previous shaders)
+and new alternated, two rounds, fps:
+
+| preset | before | after |
+|---|---|---|
+| full | 14.2, 13.7 | 14.4, 14.2 |
+| fast | 19.3, 19.3 | 18.7, 19.2 |
+| medium | 22.6, 24.5 | 24.9, 25.2 |
+| light | 27.6, 26.4 | 29.1, 29.2 |
+
+So 6-10 % at light, a few per cent at medium, and within the noise at full and fast, where the
+search dominates. Less than the profile suggested, because outside profiling the copies partly
+overlapped the GPU's work. Tests pass.

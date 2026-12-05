@@ -56,8 +56,8 @@ some denoising for speed (real 4K: on an M1 Pro 20 s of a gig clip 2026-12-05, o
 |---|---|---|---|---|
 | `full` (default) | nothing | about 14 fps | about 33 fps | as tuned |
 | `fast` | a quicker motion search, same frames averaged | about 19 fps | about 40 fps | within 0.1 dB of full |
-| `medium` | also 4 frames each side instead of 6 | about 24 fps, faster than real time | about 49 fps | about 1 dB less |
-| `light` | also 3 frames each side | about 28 fps | about 54 fps | about 1.75 dB less |
+| `medium` | also 4 frames each side instead of 6 | about 25 fps, faster than real time | about 49 fps | about 1 dB less |
+| `light` | also 3 frames each side | about 29 fps | about 54 fps | about 1.75 dB less |
 
 The lighter presets leave a little more grain in flat areas; none showed smearing or ghosting on
 moving detail. The preset is recorded in each file's comment tag.

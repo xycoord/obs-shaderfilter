@@ -85,6 +85,9 @@ pub struct Gpu {
     blur_n: u32,
     /// Frames of at most this many pixels are averaged, blurred and mixed two at a time (Metal).
     batch2_px: usize,
+    /// final_yuv.wgsl reads the inverse table as pairs of neighbouring entries, one 8-byte read a
+    /// look-up (Metal; GIGDENOISE_ITAB2=0/1 overrides). See run().
+    itab2: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pub adapter_name: String,
@@ -200,6 +203,11 @@ impl Gpu {
         // for measuring variants loaded with GIGDENOISE_WGSL_DIR (blur_win.wgsl is written for 4).
         let blur_win = std::env::var("GIGDENOISE_BLUR").map(|v| v == "win").unwrap_or(info.backend == wgpu::Backend::Metal || info.vendor == 0x10de);
         let blur_n: u32 = if blur_win { std::env::var("GIGDENOISE_BLUR_N").ok().and_then(|v| v.parse().ok()).unwrap_or(4).max(1) } else { 1 };
+        // The output conversion's inverse-table look-ups as one 8-byte read of a pair of entries
+        // (final_yuv.wgsl inv_pair): on an M1 Pro the look-ups were half its time, and pairs took a
+        // real 4K call's output step from 64 to 55 ms, same values read (2026-12-05). Metal only
+        // (untried elsewhere); GIGDENOISE_ITAB2=0/1 overrides.
+        let itab2 = std::env::var("GIGDENOISE_ITAB2").map(|v| v == "1").unwrap_or(info.backend == wgpu::Backend::Metal);
         let mut pipes = std::collections::HashMap::new();
         let mut wg = std::collections::HashMap::new();
         for (name, src) in [
@@ -275,6 +283,9 @@ impl Gpu {
                              if half_px { "@group(0) @binding(1) var<storage, read> planes: array<vec2<u32>>;\nfn px_at(i: u32) -> vec4<f32> { let q = planes[i]; return vec4(unpack2x16float(q.x), unpack2x16float(q.y)); }" }
                              else { "@group(0) @binding(1) var<storage, read> planes: array<vec4<f32>>;\nfn px_at(i: u32) -> vec4<f32> { return planes[i]; }" })
                     .replace("const BN: u32 = 1u;", &format!("const BN: u32 = {blur_n}u;"))
+                    .replace("@group(0) @binding(5) var<storage, read> itab: array<f32>;    // [3][inv_n]\n// Entries j and j + 1 of the inverse table. On Metal lib.rs binds the table as pairs instead\n// (array<vec2<f32>>, entry j's pair at j), so each look-up is one 8-byte read rather than two.\nfn inv_pair(j: u32) -> vec2<f32> { return vec2(itab[j], itab[j + 1u]); }",
+                             if itab2 { "@group(0) @binding(5) var<storage, read> itab: array<vec2<f32>>;   // [3][inv_n] pairs (entry j, entry j + 1)\nfn inv_pair(j: u32) -> vec2<f32> { return itab[j]; }" }
+                             else { "@group(0) @binding(5) var<storage, read> itab: array<f32>;    // [3][inv_n]\nfn inv_pair(j: u32) -> vec2<f32> { return vec2(itab[j], itab[j + 1u]); }" })
                     // Without the patch, declare no workgroup memory: Metal reserves it even when unused.
                     .replace("var<workgroup> tile: array<u32, TW * TH>;", if cur_tile { "var<workgroup> tile: array<u32, TW * TH>;" } else { "var<workgroup> tile: array<u32, 1>;" })
                     // On Metal the search skips its tried-vector list (a dynamically indexed private
@@ -332,7 +343,7 @@ impl Gpu {
         // than two (1080p 260 -> 196 ms per 13 frames); at 3200x1800 and 4K one and two were the same.
         // lab/denoisers.py's _gpu_plan budgets the second frame's buffers by the same rule.
         let batch2_px = if info.backend == wgpu::Backend::Metal { 4_000_000 } else { 0 };
-        Ok(Gpu { max_binding, discrete_mem, budget, wg, host, metal_import, planes_px, half_px, blur_win, blur_n, batch2_px, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
+        Ok(Gpu { max_binding, discrete_mem, budget, wg, host, metal_import, planes_px, half_px, blur_win, blur_n, batch2_px, itab2, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
     }
 
     /// A storage buffer holding `bytes`, at least one word long: a binding can't be empty, which a
@@ -871,6 +882,7 @@ pub fn run(
         },
         Io::Yuv { .. } => None,
     };
+    let mut v210_import = false;   // v210 frames used in place (Metal), see below
     let b_in = match (&in_import, &io) {
         (Some((buf, off)), Io::Rgb { input, .. }) => {
             let st = input.strides();
@@ -882,13 +894,31 @@ pub fn run(
             base.pad2 |= 2 | if *full_range { 4 } else { 0 };
             match input {
                 YuvIn::Planar { .. } => gpu.empty(h * w.div_ceil(2) * 2),
-                YuvIn::V210 { x0, .. } => {
+                YuvIn::V210 { src, x0, .. } => {
                     // or one frame of the v210 groups covering the piece; pad2 bit 8: v210, with
                     // in_off the piece's first pixel within the groups and in_sy their row words
                     let (g0, g1) = input.groups();
                     base.pad2 |= 8;
-                    (base.in_off, base.in_sy) = ((x0 - 6 * g0) as u32, (4 * (g1 - g0)) as u32);
-                    gpu.empty(h * 4 * (g1 - g0))
+                    // On Metal the call's frames are used in place (shared memory), the whole rows,
+                    // so the transform reads frame t's piece from in_sx + t * in_st (words), rows
+                    // in_sy apart. Before, each frame was copied into a one-frame buffer first: on an
+                    // M1 Pro about 4 ms a 4K frame on the main thread, longer than the transform the
+                    // GPU then waited for (2026-12-05). Same words read. GIGDENOISE_IMPORT=0: copied.
+                    let rw = src.dim().2;
+                    let imp = if gpu.metal_import && src.is_standard_layout() {
+                        unsafe { gpu.import(src.as_ptr() as *const u8, src.len() * 4) }
+                    } else { None };
+                    match imp {
+                        Some((buf, off)) => {
+                            (base.in_off, base.in_sy, base.in_st, base.in_sx) = ((x0 - 6 * g0) as u32, rw as u32, (h * rw) as u32, off + (4 * g0) as u32);
+                            v210_import = true;
+                            buf
+                        }
+                        None => {
+                            (base.in_off, base.in_sy) = ((x0 - 6 * g0) as u32, (4 * (g1 - g0)) as u32);
+                            gpu.empty(h * 4 * (g1 - g0))
+                        }
+                    }
                 }
             }
         }
@@ -902,6 +932,13 @@ pub fn run(
     let b_mat = gpu.storage(bytemuck::cast_slice(mat));
     let b_imat = gpu.storage(bytemuck::cast_slice(imat));
     let b_itab = gpu.storage(bytemuck::cast_slice(inv_tab));
+    // final_yuv's table as pairs (entry j, entry j + 1) where Gpu::itab2; the last entry of each
+    // plane pairs with itself (never read: look-ups stop one short of the end).
+    let b_itab_out = if gpu.itab2 {
+        let n = inv_tab.len() / 3;
+        let pairs2: Vec<f32> = (0..inv_tab.len()).flat_map(|j| [inv_tab[j], inv_tab[if (j + 1) % n == 0 { j } else { j + 1 }]]).collect();
+        gpu.storage(bytemuck::cast_slice(&pairs2))
+    } else { b_itab.clone() };
     let b_pairs = gpu.storage(bytemuck::cast_slice(&pairs));
     let b_lookup = gpu.storage(bytemuck::cast_slice(&lookup));
     // The opponent planes: three [T][H][W] buffers (one 36-frame 4K window is 1.2 GB a plane, inside
@@ -950,11 +987,11 @@ pub fn run(
     // 1. forward transform (+ level-0 brightness). A copied-in input goes up one frame at a time,
     // each frame's transform submitted as soon as it is written, so the GPU works on one frame
     // while the next is copied. In a stream, frames carried over are already done.
-    let per = if in_import.is_some() { t_len } else { 1 };
+    let per = if in_import.is_some() || v210_import { t_len } else { 1 };
     let mut t_up = 0.0;
     for a in (carry..t_len).step_by(per) {
         let b = (a + per).min(t_len);
-        if in_import.is_none() {
+        if in_import.is_none() && !v210_import {
             let t0 = std::time::Instant::now();
             match &io {
                 Io::Rgb { input, .. } => gpu.write_frames(&b_in, input, a, b, 0),
@@ -1228,7 +1265,7 @@ pub fn run(
         q.lo0 = if out_import.is_none() { a as u32 } else { 0 };
         if yuv {
             // four output pixels a thread (final_yuv.wgsl)
-            gpu.dispatch(&mut e, "final_yuv", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab, &b_out], (ow / 4) as u32, oh as u32, nf);
+            gpu.dispatch(&mut e, "final_yuv", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab_out, &b_out], (ow / 4) as u32, oh as u32, nf);
         } else {
             gpu.dispatch(&mut e, "final", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab, &b_out], ow as u32, oh as u32, nf);
         }
@@ -1275,7 +1312,7 @@ pub fn run(
     let t_rd = std::time::Instant::now() - std::time::Duration::from_secs_f64(t_rd);
     // Release memory imported for this piece now, while the numpy arrays are certainly still alive;
     // copied-in/out buffers came from empty() and go back to the pool (or are dropped).
-    if !in_whole_given && in_import.is_some() { b_in.destroy(); }
+    if (!in_whole_given && in_import.is_some()) || v210_import { b_in.destroy(); }
     if !out_whole_given && out_import.is_some() { b_out.destroy(); }
     if let Some(st) = store { STORE.with(|s| **s.borrow_mut() = Some(st)); }
     pool_recycle();
