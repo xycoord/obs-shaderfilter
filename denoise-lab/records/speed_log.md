@@ -1600,3 +1600,21 @@ and new alternated, two rounds, fps:
 So 6-10 % at light, a few per cent at medium, and within the noise at full and fast, where the
 search dominates. Less than the profile suggested, because outside profiling the copies partly
 overlapped the GPU's work. Tests pass.
+
+### PC re-check of the Mac's 5 Dec commits (ac7f09d, 7328c4a) (2026-12-05)
+
+The rewritten `final_yuv.wgsl` runs on the PC too (the paired inverse table, `GIGDENOISE_ITAB2`, and
+v210 frames used in place are Metal only). Whole clip (`gerry_80s.mov`, 960 frames), the module
+built before and after the merge, interleaved, the same (new) `denoise_clip.py`:
+
+| preset | before (fps) | after (fps) | video stream |
+|---|---|---|---|
+| full | 29.4 / 29.6 | 29.3 / 29.9 | identical |
+| fast | 34.8 / 38.1 / 37.1 | 38.2 / 37.3 / 36.2 | identical (9cb8c4c2, as on 4 Dec) |
+| medium | 42.5 / 41.8 | 42.8 / 40.6 | identical |
+| light | 42.1 / 42.0 | 41.6 / 42.0 | identical |
+
+So on the PC the output is bit for bit unchanged and the speed is the same. All runs were slower
+than on 4 Dec (light 42 against 55) because Reaper was in use, holding about 4 cores; both builds
+were equally affected. `test_denoise_clip` passes, including GPU ProRes packets and timing against
+`prores_aw` with the added `-time_base:v`.
