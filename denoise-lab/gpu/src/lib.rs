@@ -96,15 +96,7 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new() -> Result<Gpu, String> {
-        // WGPU_BACKEND=vulkan/dx12/metal/gl picks the backend (for measuring; wgpu's default otherwise).
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        if let Some(b) = wgpu::Backends::from_env() { desc.backends = b; }
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        let adapter = adapter_ref().as_ref().map_err(|e| e.clone())?;
         let info = adapter.get_info();
         // A discrete GPU's own memory (its largest device-local heap), so the planner can use
         // more of it; 0 for integrated GPUs, which share system memory, and non-Vulkan backends.
@@ -1396,14 +1388,41 @@ fn pool_recycle() {
 }
 
 thread_local! {
+    // Leaked rather than dropped at thread exit (see GPU below). Requesting the adapter alone is
+    // fast (no shader compiles), so callers can check is_discrete() before starting the decoder
+    // while still overlapping device creation / shader compilation with ffmpeg start-up.
+    static ADAPTER: std::cell::OnceCell<&'static Result<wgpu::Adapter, String>> = const { std::cell::OnceCell::new() };
     // The device is leaked rather than dropped at thread exit: dropping it during process
     // teardown crashed every process that used the GPU (access violation at exit on Windows).
     static GPU: std::cell::OnceCell<&'static Result<Gpu, String>> = const { std::cell::OnceCell::new() };
 }
 
+fn adapter_ref() -> &'static Result<wgpu::Adapter, String> {
+    ADAPTER.with(|a| *a.get_or_init(|| Box::leak(Box::new({
+        // WGPU_BACKEND=vulkan/dx12/metal/gl picks the backend (for measuring; wgpu's default otherwise).
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        if let Some(b) = wgpu::Backends::from_env() { desc.backends = b; }
+        let instance = wgpu::Instance::new(desc);
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no GPU adapter: {e}"))
+    }))))
+}
+
 /// The GPU, opened on first use.
 fn gpu_ref() -> &'static Result<Gpu, String> {
     GPU.with(|g| *g.get_or_init(|| Box::leak(Box::new(Gpu::new()))))
+}
+
+/// True for a discrete GPU, false for an integrated GPU (shares memory and is the limit).
+#[pyfunction]
+fn is_discrete() -> PyResult<bool> {
+    match adapter_ref() {
+        Ok(adapter) => Ok(adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu),
+        Err(e) => Err(pyo3::exceptions::PyRuntimeError::new_err(e.clone())),
+    }
 }
 
 #[pyfunction]
@@ -1810,6 +1829,7 @@ fn gigdenoise_gpu(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(denoise_tiles_yuv, m)?)?;
     m.add_function(wrap_pyfunction!(denoise_tiles_v210, m)?)?;
     m.add_function(wrap_pyfunction!(adapter, m)?)?;
+    m.add_function(wrap_pyfunction!(is_discrete, m)?)?;
     m.add_function(wrap_pyfunction!(max_binding, m)?)?;
     m.add_function(wrap_pyfunction!(discrete_memory, m)?)?;
     m.add_function(wrap_pyfunction!(profile, m)?)?;

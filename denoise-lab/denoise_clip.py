@@ -423,14 +423,16 @@ def denoise(src, dst, info, a, segments=None):
     v210 = yuv and hasattr(g, "denoise_tiles_v210") and os.environ.get("GIGDENOISE_V210", "1") != "0"
     rw = denoisers.v210_row_words(w)
     raw_out = ["-c:v", "v210", "-f", "rawvideo"] if v210 else ["-f", "rawvideo", "-pix_fmt", "yuv422p10le"]
-    # prores-fast is coded on the GPU, bit for bit what ffmpeg's prores_aw writes (gpu/src/prores.rs):
-    # only each frame's packet comes back from the card (about 1.5 MB at 4K, not 33 MB of planes), no
-    # CPU encoder runs, and ffmpeg only copies the packets into the .mov. GIGDENOISE_GPU_PRORES=0: CPU.
-    # Not on a Mac by default (GIGDENOISE_GPU_PRORES=1 turns it on): there the GPU is the limit and
-    # read-back is free (shared memory), so it only adds work to the card. M1 Pro, 20 s of real 4K at
-    # --preset light, --codec prores-fast: 11.2 fps on the GPU against 27.1 with prores_aw (2026-12-05).
+    # prores-fast is coded on the GPU on discrete cards, bit for bit what ffmpeg's prores_aw writes
+    # (gpu/src/prores.rs): only each frame's packet comes back over PCIe (~1.5 MB at 4K, not 33 MB
+    # of planes), no CPU encoder runs, and ffmpeg only copies the packets into the .mov.
+    # GIGDENOISE_GPU_PRORES=0/1 overrides. Off by default on integrated GPUs (Apple Silicon, Intel
+    # Arc), where memory is shared and the GPU is the limit, so CPU prores_aw runs in parallel on
+    # idle cores: M1 Pro 4K light 11.2 -> 27.1 fps (2026-12-05); Intel Arc 130V 4K fast 6.4 -> 8.75
+    # fps (+36%), light 8.8 -> 13.0 fps (+48%), identical video stream (2026-12-05).
+    gpu_pr_default = "1" if getattr(g, "is_discrete", lambda: sys.platform != "darwin")() else "0"
     gpu_pr = (a.codec == "prores-fast" and v210 and hasattr(g, "prores_encode")
-              and os.environ.get("GIGDENOISE_GPU_PRORES", "0" if sys.platform == "darwin" else "1") != "0")
+              and os.environ.get("GIGDENOISE_GPU_PRORES", gpu_pr_default) != "0")
     # (GIGDENOISE_DEC_THREADS / GIGDENOISE_ENC_THREADS cap ffmpeg's threads, for measuring)
     dthr = ["-threads", os.environ["GIGDENOISE_DEC_THREADS"]] if os.environ.get("GIGDENOISE_DEC_THREADS") else []
     ethr = ["-threads", os.environ["GIGDENOISE_ENC_THREADS"]] if os.environ.get("GIGDENOISE_ENC_THREADS") else []
