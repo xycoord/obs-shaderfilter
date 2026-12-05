@@ -262,7 +262,11 @@ impl Gpu {
             // 32 (12: 205, 16: 192, 24: 186, 64: 194), same output. Untried elsewhere.
             // GIGDENOISE_STRIP overrides (0 = row by row).
             let no_seen = std::env::var("GIGDENOISE_SEEN").map(|v| v == "0").unwrap_or(metal || nv || intel);
-            let strip: u32 = std::env::var("GIGDENOISE_STRIP").ok().and_then(|v| v.parse().ok()).unwrap_or(if nv { 32 } else { 0 });
+            let strip_env = std::env::var("GIGDENOISE_STRIP").ok().and_then(|v| v.parse::<u32>().ok());
+            let strip: u32 = strip_env.unwrap_or(if nv || intel { 32 } else { 0 });
+            // On Intel Arc, strips hurt on narrow tiles (1056 px: -5.6 %) but gain +21 % on untiled
+            // 4K (3840 px: 8.55 -> 10.3-11.2 fps, identical output), so gate the default to >= 2560 px.
+            let strip_min_w: u32 = if strip_env.is_none() && intel { 2560 } else { 0 };
             let desc = wgpu::ShaderModuleDescriptor {
                 label: Some(name),
                 source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}")
@@ -296,6 +300,7 @@ impl Gpu {
                     .replace("const SAD_INT: bool = false;", &format!("const SAD_INT: bool = {search_int};"))
                     .replace("const VEC_REF: bool = false;", &format!("const VEC_REF: bool = {search_int};"))
                     .replace("const STRIP: u32 = 0u;", &format!("const STRIP: u32 = {strip}u;"))
+                    .replace("const STRIP_MIN_W: u32 = 0u;", &format!("const STRIP_MIN_W: u32 = {strip_min_w}u;"))
                     .replace("fn lanes(d: u32) -> u32 { return (d & 0x00FF00FFu) + ((d >> 8u) & 0x00FF00FFu); }",
                         if dot4 { "fn lanes(d: u32) -> u32 { return dot4U8Packed(d, 0x01010101u); }" } else { "fn lanes(d: u32) -> u32 { return (d & 0x00FF00FFu) + ((d >> 8u) & 0x00FF00FFu); }" })
                     .replace("fn lane_sum(acc: u32) -> u32 { return (acc & 0xFFFFu) + (acc >> 16u); }",
@@ -898,7 +903,7 @@ pub fn run(
                     // M1 Pro about 4 ms a 4K frame on the main thread, longer than the transform the
                     // GPU then waited for (2026-12-05). Same words read. GIGDENOISE_IMPORT=0: copied.
                     let rw = src.dim().2;
-                    let imp = if gpu.metal_import && src.is_standard_layout() {
+                    let imp = if (gpu.metal_import || gpu.host.is_some()) && src.is_standard_layout() {
                         unsafe { gpu.import(src.as_ptr() as *const u8, src.len() * 4) }
                     } else { None };
                     match imp {

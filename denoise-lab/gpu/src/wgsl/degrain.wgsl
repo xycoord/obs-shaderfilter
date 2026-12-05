@@ -47,12 +47,13 @@ var<workgroup> g_wt: array<vec2<f32>, 128>;    // (luma, chroma) weight; 0 = ref
 // L2 cache: at 4K, whole-width rows made the averaging 17 % slower than two 2016-px tiles did.
 // Only which workgroup does which cell changes, so the output is the same.
 const STRIP: u32 = 0u;
+const STRIP_MIN_W: u32 = 0u;
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>,
         @builtin(local_invocation_index) li: u32, @builtin(local_invocation_id) lid: vec3<u32>) {
     var cx = wid.x; var cy = wid.y;
-    if (STRIP > 0u) {
+    if (STRIP > 0u && P.w >= STRIP_MIN_W) {
         let sw = max(STRIP, 1u);                      // (naga rejects a constant division by 0)
         let nx = (P.w + 7u) / 8u; let ny = (P.h + 7u) / 8u;
         let lin = wid.y * nx + wid.x;
