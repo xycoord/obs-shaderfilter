@@ -1,0 +1,25 @@
+[package]
+name = "gigdenoise_gpu"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "gigdenoise_gpu"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["extension-module"] }
+numpy = "0.30"
+wgpu = "30"
+ash = "0.38"
+pollster = "1"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+
+# The zero-copy path is written against wgpu's Vulkan backend, which macOS builds leave out unless
+# this feature is on. The Mac still runs on Metal; this only lets the crate compile there.
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", features = ["vulkan-portability"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "block2", "MTLAllocation", "MTLBuffer", "MTLDevice", "MTLResource"] }

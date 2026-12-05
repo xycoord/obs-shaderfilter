@@ -1,0 +1,16 @@
+.venv/
+footage/
+testset/review/
+results/
+review_out/
+inspect/
+build.log
+__pycache__/
+sources/
+testset_seed2/
+testset/*/synthetic/
+testset/*/real/
+fetch.log
+bench_input.npy
+rust/target/
+gpu/target/
