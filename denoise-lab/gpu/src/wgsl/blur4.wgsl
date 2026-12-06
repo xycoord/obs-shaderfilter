@@ -9,7 +9,7 @@
 // Near the ends of the axis the samples are read one at a time with a reflected index.
 @group(0) @binding(1) var<storage, read> src: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> kern: array<f32>;      // 2*radius+1 taps
-@group(0) @binding(3) var<storage, read_write> dst: array<vec4<f32>>; // [T][H][W]
+@group(0) @binding(3) var<storage, read_write> dst: array<vec2<f32>>; // [T][H][W] (pairs of floats)
 // pad4 = 1: write (light - blurred)^2 instead of the blur (hp2.wgsl folded into the pass).
 @group(0) @binding(4) var<storage, read> light: array<vec4<f32>>; // [T][3][H][W]
 // The taps for x as vec4s: kv[q] holds tap index 4q - 4 - R4 + radius .. +3 (zero outside the
@@ -25,12 +25,13 @@ fn refl(i: i32, n: i32) -> i32 {
 }
 
 fn put(o: u32, lo: u32, a: vec4<f32>) {
+    var v = a;
     if ((P.pad4 & 1u) != 0u) {
         let d = light[lo] - a;
-        dst[o] = d * d;
-    } else {
-        dst[o] = a;
+        v = d * d;
     }
+    dst[o * 2u] = v.xy;
+    dst[o * 2u + 1u] = v.zw;
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -111,6 +112,19 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     let o = (tl * P.h + u32(y0)) * w4 + id.x;
+    if ((P.pad4 & 4u) != 0u) {
+        // Fused hp2 + 2x2 downsample: 4 rows x 4 cols -> 2 rows x 2 half-res cols (coalesced vec2 writes).
+        let d0 = light[o + lshift] - a0;
+        let d1 = light[o + w4 + lshift] - a1;
+        let d2 = light[o + 2u * w4 + lshift] - a2;
+        let d3 = light[o + 3u * w4 + lshift] - a3;
+        let r0 = d0 * d0 + d1 * d1;
+        let r1 = d2 * d2 + d3 * d3;
+        let ho = (tl * (P.h / 2u) + u32(y0) / 2u) * w4 + id.x;
+        dst[ho] = 0.25 * vec2(r0.x + r0.y, r0.z + r0.w);
+        dst[ho + w4] = 0.25 * vec2(r1.x + r1.y, r1.z + r1.w);
+        return;
+    }
     put(o, o + lshift, a0);
     if (y0 + 1 < n) { put(o + w4, o + w4 + lshift, a1); }
     if (y0 + 2 < n) { put(o + 2u * w4, o + 2u * w4 + lshift, a2); }

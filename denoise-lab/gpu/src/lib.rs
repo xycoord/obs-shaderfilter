@@ -99,6 +99,9 @@ pub struct Gpu {
     /// in FrameStore, and derive backward pairs (ti, ti-d) via search_rev.wgsl. Intel default;
     /// GIGDENOISE_SYM_SEARCH=0/1 overrides.
     sym_search: bool,
+    /// Fused blur4y(hp=true) 2x2 downsample + half-resolution energy_sigma blur + bilinear upsample
+    /// in final_yuv/final. GIGDENOISE_HALF_ENERGY=0/1.
+    half_energy: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pub adapter_name: String,
@@ -216,6 +219,7 @@ impl Gpu {
             && std::env::var("GIGDENOISE_SL_HALF").map(|v| v == "1").unwrap_or(info.vendor == 0x8086);
         let bake_di = std::env::var("GIGDENOISE_BAKE_DI").map(|v| v == "1").unwrap_or(info.vendor == 0x8086);
         let sym_search = std::env::var("GIGDENOISE_SYM_SEARCH").map(|v| v != "0").unwrap_or(info.vendor == 0x8086);
+        let half_energy = blur_win && std::env::var("GIGDENOISE_HALF_ENERGY").map(|v| v != "0").unwrap_or(info.vendor == 0x8086);
         let degrain_px_shared = planes_px && std::env::var("GIGDENOISE_PX_SHARED").map(|v| v == "1").unwrap_or(info.vendor == 0x8086);
         let mut pipes = std::collections::HashMap::new();
         let mut wg = std::collections::HashMap::new();
@@ -394,7 +398,7 @@ impl Gpu {
         // than two (1080p 260 -> 196 ms per 13 frames); at 3200x1800 and 4K one and two were the same.
         // lab/denoisers.py's _gpu_plan budgets the second frame's buffers by the same rule.
         let batch2_px = if info.backend == wgpu::Backend::Metal { 4_000_000 } else { 0 };
-        Ok(Gpu { max_binding, discrete_mem, budget, wg, host, metal_import, planes_px, half_px, blur_win, blur_n, batch2_px, itab2, sl_half, bake_di, sym_search, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
+        Ok(Gpu { max_binding, discrete_mem, budget, wg, host, metal_import, planes_px, half_px, blur_win, blur_n, batch2_px, itab2, sl_half, bake_di, sym_search, half_energy, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
     }
 
     /// A storage buffer holding `bytes`, at least one word long: a binding can't be empty, which a
@@ -769,7 +773,7 @@ impl YuvIn<'_> {
 /// only its new frames. Each slot remembers a hash of its frame's input, so a carried frame that
 /// isn't the one in the ring is caught and everything is computed afresh.
 struct FrameStore {
-    key: (usize, usize, bool, bool),    // h, w, planes_px, half_px
+    key: (usize, usize, bool, bool, bool),    // h, w, planes_px, half_px, one_lum
     ring: usize,
     planes: (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer),   // as run() binds them: plane 1 (or px), plane 0, plane 2
     pyr: Vec<wgpu::Buffer>,             // f32 levels 1..
@@ -819,7 +823,7 @@ fn packed_words(wl: u32, hl: u32) -> usize {
 }
 
 impl FrameStore {
-    fn new(gpu: &Gpu, h: usize, w: usize, ring: usize) -> FrameStore {
+    fn new(gpu: &Gpu, h: usize, w: usize, ring: usize, one_lum: bool) -> FrameStore {
         let mut bytes = 0u64;
         let mut alloc = |words: usize| {
             bytes += 4 * words.max(1) as u64;
@@ -830,12 +834,16 @@ impl FrameStore {
             })
         };
         let one = ring * h * w;
-        let planes = if gpu.planes_px { (alloc(gpu.px_words() * one), alloc(one), alloc(1)) } else { (alloc(one), alloc(one), alloc(one)) };
+        let planes = if gpu.planes_px {
+            (alloc(gpu.px_words() * one), alloc(if one_lum { 1 } else { one }), alloc(1))
+        } else {
+            (alloc(one), alloc(one), alloc(one))
+        };
         let dims = level_dims(w as u32, h as u32);
-        let pyr = dims[1..].iter().map(|&(wl, hl)| alloc((wl * hl) as usize * ring)).collect();
+        let pyr = if one_lum { Vec::new() } else { dims[1..].iter().map(|&(wl, hl)| alloc((wl * hl) as usize * ring)).collect() };
         let packed = dims.iter().map(|&(wl, hl)| alloc(packed_words(wl, hl) * ring)).collect();
         FrameStore {
-            key: (h, w, gpu.planes_px, gpu.half_px), ring, planes, pyr, packed,
+            key: (h, w, gpu.planes_px, gpu.half_px, one_lum), ring, planes, pyr, packed,
             base: 0, last_t: 0, hashes: vec![0; ring],
             mv_key: None, mv_cap: 0, mv_bufs: None, mv_tokens: Vec::new(), mv_bytes: 0, bytes,
         }
@@ -991,6 +999,11 @@ pub fn run(
     // the brightness. See forward.wgsl.
     // A stream (copied-in input only): the per-frame buffers come from the frame store, and the
     // frames carried over from the last call are already in it (see FrameStore).
+    // With planes_px and per-frame uploads (per == 1), lum0 and the f32 pyramid are only needed
+    // long enough to build packed[0..]; running forward -> down -> pack per frame with 1-frame
+    // scratch buffers frees ~1.06 GB in FrameStore at 4K and overlaps down+pack with CPU upload.
+    let per = if in_import.is_some() || v210_import { t_len } else { 1 };
+    let one_lum = gpu.planes_px && per == 1 && std::env::var("GIGDENOISE_ONE_LUM").map(|v| v != "0").unwrap_or(true);
     let mut store: Option<FrameStore> = None;
     let mut carry = 0usize;
     let mut frame_hashes: Vec<u64> = Vec::new();
@@ -999,8 +1012,8 @@ pub fn run(
         // call is shorter (no frames carried), so the second rebuilds it once, at full size.
         let ring = t_len;
         let mut st = STORE.with(|s| s.borrow_mut().take())
-            .filter(|st| st.key == (h, w, gpu.planes_px, gpu.half_px) && st.ring >= t_len)
-            .unwrap_or_else(|| { drop_store(); FrameStore::new(gpu, h, w, ring) });
+            .filter(|st| st.key == (h, w, gpu.planes_px, gpu.half_px, one_lum) && st.ring >= t_len)
+            .unwrap_or_else(|| { drop_store(); FrameStore::new(gpu, h, w, ring, one_lum) });
         // Frames hashed by several threads: one thread took about 25 ms a 4K call (more with ffmpeg
         // busy alongside), in the call's critical path. Same hashes.
         let mut hashes = vec![0u64; t_len];
@@ -1158,18 +1171,27 @@ pub fn run(
     let b_pairs = gpu.storage(bytemuck::cast_slice(&pairs));
     let b_lookup = gpu.storage(bytemuck::cast_slice(&lookup));
     let one_plane = t_len * h * w;
-    let (b_planes, levels0, b_pl2) = if let Some(st) = &store {
+    let (b_planes, levels0, b_pl2) = if one_lum {
+        let bp = match &store { Some(st) => st.planes.0.clone(), None => gpu.empty(gpu.px_words() * one_plane) };
+        (bp, gpu.empty(h * w), gpu.empty(1))
+    } else if let Some(st) = &store {
         (st.planes.0.clone(), st.planes.1.clone(), st.planes.2.clone())
     } else if gpu.planes_px {
         (gpu.empty(gpu.px_words() * one_plane), gpu.empty(one_plane), gpu.empty(1))
     } else {
         (gpu.empty(one_plane), gpu.empty(one_plane), gpu.empty(one_plane))
     };
+    let dims = level_dims(ww, hh);
+    let pyr_scratch: Vec<wgpu::Buffer> = if one_lum {
+        dims[1..].iter().map(|&(wl, hl)| gpu.empty((wl * hl) as usize)).collect()
+    } else { Vec::new() };
+    let packed_bufs: Vec<wgpu::Buffer> = dims.iter().enumerate().map(|(li, &(wl, hl))| {
+        match &store { Some(st) => st.packed[li].clone(), None => gpu.empty(packed_words(wl, hl) * t_len) }
+    }).collect();
 
-    // 1. forward transform (+ level-0 brightness). A copied-in input goes up one frame at a time,
-    // each frame's transform submitted as soon as it is written, so the GPU works on one frame
-    // while the next is copied. In a stream, frames carried over are already done.
-    let per = if in_import.is_some() || v210_import { t_len } else { 1 };
+    // 1. forward transform (+ level-0 brightness, and with one_lum also down + pack per frame so
+    // lum0 stays cache-hot and overlaps with the next frame's CPU upload). A copied-in input goes
+    // up one frame at a time; in a stream, frames carried over are already done.
     let mut t_up = 0.0;
     for a in (carry..t_len).step_by(per) {
         let b = (a + per).min(t_len);
@@ -1188,37 +1210,54 @@ pub fn run(
         let mut e = gpu.device.create_command_encoder(&Default::default());
         let mut p = base;
         p.pad3 = a as u32;
+        if one_lum { p.pad2 |= 64; }
         gpu.dispatch(&mut e, if yuv { "forward_yuv" } else { "forward" }, &p, &[&b_in, &b_ftab, &b_mat, &b_planes, &levels0, &b_pl2], ww, hh, (b - a) as u32);
+        if one_lum {
+            // Build packed level 0 and all coarser levels for frame `a` immediately while lum0 is hot.
+            let (w4p0, hp0) = (((ww + 3) / 4 + 2 * LUM_PAD / 4).next_multiple_of(2), hh + 2 * LUM_PAD);
+            let mut q = p;
+            q.wl = ww; q.hl = hh;
+            gpu.dispatch(&mut e, "pack", &q, &[&levels0, &packed_bufs[0]], w4p0, hp0, 1);
+            for (li, &(wl, hl)) in dims.iter().enumerate().skip(1) {
+                let (wc, hc) = dims[li - 1];
+                let src_pyr = if li == 1 { &levels0 } else { &pyr_scratch[li - 2] };
+                let dst_pyr = &pyr_scratch[li - 1];
+                let mut dq = p;
+                dq.wl = wl; dq.hl = hl; dq.wc = wc; dq.hc = hc;
+                gpu.dispatch(&mut e, "down", &dq, &[src_pyr, dst_pyr], wl, hl, 1);
+                let (w4p, hp) = (((wl + 3) / 4 + 2 * LUM_PAD / 4).next_multiple_of(2), hl + 2 * LUM_PAD);
+                gpu.dispatch(&mut e, "pack", &dq, &[dst_pyr, &packed_bufs[li]], w4p, hp, 1);
+            }
+        }
         gpu.queue.submit([e.finish()]);
     }
     if prof { PROFILE.with(|m| *m.borrow_mut().entry("host_upload".into()).or_insert(0.0) += t_up); }
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     let mut levels: Vec<(u32, u32, wgpu::Buffer)> = vec![(ww, hh, levels0.clone())];
-    // 2. pyramid (in a stream, for the new frames only: pad3 is the first frame done)
-    let dims = level_dims(ww, hh);
-    for (li, &(wl, hl)) in dims.iter().enumerate().skip(1) {
-        let (wc, hc) = dims[li - 1];
-        let buf = match &store { Some(st) => st.pyr[li - 1].clone(), None => gpu.empty((wl * hl) as usize * t_len) };
-        let mut p = base;
-        p.wl = wl; p.hl = hl; p.wc = wc; p.hc = hc; p.pad3 = carry as u32;
-        if carry < t_len {
-            gpu.dispatch(&mut enc, "down", &p, &[&levels.last().unwrap().2, &buf], wl, hl, (t_len - carry) as u32);
+    // 2. pyramid (in a stream, for the new frames only: pad3 is the first frame done; skipped when one_lum already built it)
+    if !one_lum {
+        for (li, &(wl, hl)) in dims.iter().enumerate().skip(1) {
+            let (wc, hc) = dims[li - 1];
+            let buf = match &store { Some(st) => st.pyr[li - 1].clone(), None => gpu.empty((wl * hl) as usize * t_len) };
+            let mut p = base;
+            p.wl = wl; p.hl = hl; p.wc = wc; p.hc = hc; p.pad3 = carry as u32;
+            if carry < t_len {
+                gpu.dispatch(&mut enc, "down", &p, &[&levels.last().unwrap().2, &buf], wl, hl, (t_len - carry) as u32);
+            }
+            levels.push((wl, hl, buf));
         }
-        levels.push((wl, hl, buf));
     }
     // 3. motion search, coarsest to finest
     let mut coarse: Option<(u32, u32, wgpu::Buffer, wgpu::Buffer)> = None;
     let mut finest: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)> = None;
-    for l in (0..levels.len()).rev() {
-        let (wl, hl, ref lum32) = levels[l];
-        // 8-bit brightness with LUM_PAD pixels of repeated edge on every side (see common.wgsl)
-        // (rows rounded up to an even number of words: the search may read them in pairs)
-        let (w4p, hp) = (((wl + 3) / 4 + 2 * LUM_PAD / 4).next_multiple_of(2), hl + 2 * LUM_PAD);
-        let lum = &match &store { Some(st) => st.packed[l].clone(), None => gpu.empty((w4p * hp * t) as usize) };
-        if carry < t_len {
+    for l in (0..dims.len()).rev() {
+        let (wl, hl) = dims[l];
+        let lum = &packed_bufs[l];
+        if !one_lum && carry < t_len {
+            let (w4p, hp) = (((wl + 3) / 4 + 2 * LUM_PAD / 4).next_multiple_of(2), hl + 2 * LUM_PAD);
             let mut p = base;
             p.wl = wl; p.hl = hl; p.pad3 = carry as u32;
-            gpu.dispatch(&mut enc, "pack", &p, &[lum32, lum], w4p, hp, (t_len - carry) as u32);
+            gpu.dispatch(&mut enc, "pack", &p, &[&levels[l].2, lum], w4p, hp, (t_len - carry) as u32);
         }
         let (bsl, offl) = if l == 0 { (16u32, 8u32) } else { (8, 0) };
         let (nbxl, nbyl) = if l == 0 { (nbx, nby) } else { ((wl + 7) / 8, (hl + 7) / 8) };
@@ -1351,15 +1390,16 @@ pub fn run(
     };
     let b_strong = gpu.empty(per * (if gpu.sl_half { 4 } else { 3 }) * h * w);
     let b_light = gpu.empty(per * (if gpu.sl_half { 1 } else { 3 }) * h * w);
-    let k1 = gauss_kernel(hp_sigma);
-    let k2 = gauss_kernel(energy_sigma);
-    let (bk1, bk2) = (gpu.storage(bytemuck::cast_slice(&k1)), gpu.storage(bytemuck::cast_slice(&k2)));
     // With blur_win, widths that are a multiple of 4 use blur4.wgsl, which reads rows a vec4 at a
     // time (blur 35 -> 22 ms on an M1 Pro, same output). GIGDENOISE_BLUR4=0 turns it off.
     let blur4 = gpu.blur_win && ww % 4 == 0 && std::env::var("GIGDENOISE_BLUR4").map_or(true, |v| v != "0");
+    let half_energy_now = gpu.half_energy && blur4 && ww % 8 == 0 && hh % 4 == 0;
+    let k1 = gauss_kernel(hp_sigma);
+    let k2 = gauss_kernel(if half_energy_now { (energy_sigma * energy_sigma - 0.5).max(0.01).sqrt() * 0.5 } else { energy_sigma });
+    let (bk1, bk2) = (gpu.storage(bytemuck::cast_slice(&k1)), gpu.storage(bytemuck::cast_slice(&k2)));
     let (bkv1, bkv2) = (gpu.storage(bytemuck::cast_slice(&kern_vec4(&k1))), gpu.storage(bytemuck::cast_slice(&kern_vec4(&k2))));
     let one = per * h * w;
-    let (ta, tb, energy) = (gpu.empty(one), gpu.empty(one), gpu.empty(one));
+    let (ta, tb, energy) = (gpu.empty(one), gpu.empty(if half_energy_now { one / 4 } else { one }), gpu.empty(if half_energy_now { one / 4 } else { one }));
     let nosub = gpu.empty(1); // blur.wgsl's unused fourth input
     let mut pending: Option<(wgpu::Buffer, usize, usize, wgpu::SubmissionIndex)> = None;
     // ProRes on the GPU: each batch's frames are coded from b_out into one of the encoder's two packet
@@ -1470,37 +1510,40 @@ pub fn run(
         // hp: write (light - blurred)^2 instead of the blur (blur_win.wgsl and blur4.wgsl, which
         // bind the light planes). sub: Some(b) blurs (src - b)^2 instead of src (blur.wgsl).
         let blur = |e: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, stride: u32, kern: &wgpu::Buffer, r: usize, axis: u32,
-                    hp: bool, dst: &wgpu::Buffer, sub: Option<&wgpu::Buffer>| {
+                    hp: bool, dst: &wgpu::Buffer, sub: Option<&wgpu::Buffer>, bw: u32, bh: u32, down2: bool| {
             let mut q = p;
+            q.w = bw; q.h = bh;
             q.radius = r as u32; q.axis = axis; q.pad1 = stride; q.pad2 = 0;
-            q.pad4 = ((hp || sub.is_some()) as u32) | if gpu.sl_half { 2 } else { 0 };
+            q.pad4 = ((hp || sub.is_some()) as u32) | if gpu.sl_half { 2 } else { 0 } | if down2 { 4 } else { 0 };
             if blur4 {
                 let kv = if std::ptr::eq(kern, &bk1) { &bkv1 } else { &bkv2 };
-                gpu.dispatch(e, if axis == 0 { "blur4x" } else { "blur4y" }, &q, &[src, kern, dst, &b_light, kv], ww / 4, if axis == 0 { hh } else { hh.div_ceil(4) }, nf);
+                gpu.dispatch(e, if axis == 0 { "blur4x" } else { "blur4y" }, &q, &[src, kern, dst, &b_light, kv], bw / 4, if axis == 0 { bh } else { bh.div_ceil(4) }, nf);
             } else if gpu.blur_win {
-                let (nx, ny) = if axis == 0 { (ww.div_ceil(gpu.blur_n), hh) } else { (ww, hh.div_ceil(gpu.blur_n)) };
+                let (nx, ny) = if axis == 0 { (bw.div_ceil(gpu.blur_n), bh) } else { (bw, bh.div_ceil(gpu.blur_n)) };
                 gpu.dispatch(e, "blur", &q, &[src, kern, dst, &b_light], nx, ny, nf);
             } else {
-                gpu.dispatch(e, "blur", &q, &[src, kern, dst, sub.unwrap_or(&nosub)], ww, hh, nf);
+                gpu.dispatch(e, "blur", &q, &[src, kern, dst, sub.unwrap_or(&nosub)], bw, bh, nf);
             }
         };
-        blur(&mut e, &b_light, if gpu.sl_half { 1 } else { 3 }, &bk1, k1.len() / 2, 0, false, &ta, None);
+        let (ew, eh) = if half_energy_now { (ww / 2, hh / 2) } else { (ww, hh) };
+        blur(&mut e, &b_light, if gpu.sl_half { 1 } else { 3 }, &bk1, k1.len() / 2, 0, false, &ta, None, ww, hh, false);
         if gpu.blur_win {
-            // (light - blurred)^2 is formed as the first blur's y pass writes it
-            blur(&mut e, &ta, 1, &bk1, k1.len() / 2, 1, true, &tb, None);
-            blur(&mut e, &tb, 1, &bk2, k2.len() / 2, 0, false, &ta, None);
+            // (light - blurred)^2 is formed as the first blur's y pass writes it (optionally fused 2x2 downsampled)
+            blur(&mut e, &ta, 1, &bk1, k1.len() / 2, 1, true, &tb, None, ww, hh, half_energy_now);
+            blur(&mut e, &tb, 1, &bk2, k2.len() / 2, 0, false, &ta, None, ew, eh, false);
         } else {
-            blur(&mut e, &ta, 1, &bk1, k1.len() / 2, 1, false, &tb, None);
+            blur(&mut e, &ta, 1, &bk1, k1.len() / 2, 1, false, &tb, None, ww, hh, false);
             // (light - blurred)^2 is formed while loading the next blur (it was the separate hp2 pass)
-            blur(&mut e, &b_light, 3, &bk2, k2.len() / 2, 0, false, &ta, Some(&tb));
+            blur(&mut e, &b_light, 3, &bk2, k2.len() / 2, 0, false, &ta, Some(&tb), ww, hh, false);
         }
-        blur(&mut e, &ta, 1, &bk2, k2.len() / 2, 1, false, &energy, None);
+        blur(&mut e, &ta, 1, &bk2, k2.len() / 2, 1, false, &energy, None, ew, eh, false);
         // 6. mix and inverse, for output frames a..b
         let mut q = base;
         q.pad3 = a as u32;
         q.lt0 = tf;
         // a copied-out output buffer holds just this batch; an imported one is the whole of `out`
         q.lo0 = if out_import.is_none() { a as u32 } else { 0 };
+        if half_energy_now { q.pad2 |= 32; }
         if yuv {
             if bake_di_now { q.pad2 |= 16; }
             // four output pixels a thread (final_yuv.wgsl)

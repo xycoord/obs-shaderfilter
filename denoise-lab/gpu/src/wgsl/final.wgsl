@@ -6,6 +6,11 @@
 @group(0) @binding(5) var<storage, read> itab: array<f32>;    // [3][inv_n]
 @group(0) @binding(6) var<storage, read_write> dst: array<f32>;
 
+fn energy_at(tl: u32, y: u32, x: u32) -> f32 {
+    if ((P.pad2 & 32u) == 0u) { return energy[(tl * P.h + y) * P.w + x]; }
+    return energy[(tl * (P.h >> 1u) + (y >> 1u)) * (P.w >> 1u) + (x >> 1u)];
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // one thread per output pixel; the output is the crop of the tile starting at (ct, cy, cx)
@@ -17,7 +22,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let x = id.x + P.cx;
     let pix = (tl * P.h + y) * P.w + x;
     let o_at = P.out_off + (oz - P.lo0) * P.out_st + id.y * P.out_sy + id.x * P.out_sx;
-    let mk = clamp((energy[pix] - P.tex_lo) / (P.tex_hi - P.tex_lo), 0.0, 1.0);
+    let mk = clamp((energy_at(tl, y, x) - P.tex_lo) / (P.tex_hi - P.tex_lo), 0.0, 1.0);
     var z: array<f32, 3>;
     for (var p = 0u; p < 3u; p++) {
         let o = ((tl * 3u + p) * P.h + y) * P.w + x;

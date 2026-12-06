@@ -25,11 +25,16 @@ fn inv_at(c: u32, yv: f32) -> f32 {
     return e.x * (1.0 - a) + e.y * a;
 }
 
+fn energy_at(tl: u32, y: u32, x: u32) -> f32 {
+    if ((P.pad2 & 32u) == 0u) { return energy[(tl * P.h + y) * P.w + x]; }
+    return energy[(tl * (P.h >> 1u) + (y >> 1u)) * (P.w >> 1u) + (x >> 1u)];
+}
+
 // The denoised RGB of tile pixel (x, y) of the per-batch frame tl, as final.wgsl makes it. Written
 // out plane by plane: arrays indexed in loops were kept in slow per-thread memory on an M1 Pro.
 fn rgb_at(tl: u32, y: u32, x: u32) -> vec3<f32> {
     let pix = (tl * P.h + y) * P.w + x;
-    let mk = clamp((energy[pix] - P.tex_lo) / (P.tex_hi - P.tex_lo), 0.0, 1.0);
+    let mk = clamp((energy_at(tl, y, x) - P.tex_lo) / (P.tex_hi - P.tex_lo), 0.0, 1.0);
     let ps = P.h * P.w;
     let o0 = ((tl * 3u) * P.h + y) * P.w + x;
     let s0 = strong[o0]; let s1 = strong[o0 + ps]; let s2 = strong[o0 + 2u * ps];

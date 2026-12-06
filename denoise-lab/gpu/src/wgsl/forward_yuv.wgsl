@@ -86,7 +86,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let z0 = mat[0] * v[0] + mat[1] * v[1] + mat[2] * v[2];
     let z1 = mat[3] * v[0] + mat[4] * v[1] + mat[5] * v[2];
     let z2 = mat[6] * v[0] + mat[7] * v[1] + mat[8] * v[2];
-    lum0[pix] = z0;
+    lum0[select(pix, y * P.w + x, (P.pad2 & 64u) != 0u)] = z0;
     if (PLANES_PX && HALF_PX) {
         // 16-bit floats, (Y, U) and (V, 0), stored through the f32 view of the buffer
         planes[pix * 2u] = bitcast<f32>(pack2x16float(vec2(z0, z1)));

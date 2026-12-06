@@ -11,8 +11,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let t = id.z + P.pad3;  // pad3: first frame of this dispatch
     if (id.x >= lum_w4p() || id.y >= lum_hp() || t >= P.t) { return; }
     let s = slot(t);
+    let ss = select(s, 0u, (P.pad2 & 64u) != 0u);
     let y = u32(clamp(i32(id.y) - LPAD, 0, i32(P.hl) - 1));
-    let row = (s * P.hl + y) * P.wl;
+    let row = (ss * P.hl + y) * P.wl;
     var v: vec4<f32>;
     for (var i = 0; i < 4; i++) {
         let x = clamp((i32(id.x) - LPADW) * 4 + i, 0, i32(P.wl) - 1);
