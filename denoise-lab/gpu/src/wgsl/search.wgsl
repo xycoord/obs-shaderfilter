@@ -3,7 +3,7 @@
 // coarser level's vector (x2) for the block under this one's centre and its four
 // neighbours. Then a small-diamond descent and one diagonal polish.
 @group(0) @binding(1) var<storage, read> lum: array<u32>;      // this level, 8-bit in fours [T][hl][(wl+3)/4] (see pack.wgsl)
-@group(0) @binding(2) var<storage, read> pairs: array<u32>;    // [npairs][2] (cur, ref)
+@group(0) @binding(2) var<storage, read> pairs: array<u32>;    // [npairs][4] (cur, ref, prev, fwd_pi)
 @group(0) @binding(3) var<storage, read> cvx: array<i32>;      // coarser vectors [npairs][nbyc][nbxc]
 @group(0) @binding(4) var<storage, read> cvy: array<i32>;
 @group(0) @binding(5) var<storage, read_write> vx: array<i32>; // this level [npairs][nbyl][nbxl]
@@ -190,18 +190,6 @@ fn sad(cur: u32, rf: u32, ox: i32, oy: i32, dx: i32, dy: i32, best: f32) -> f32 
         }
         if (b == 8) {
             // Coarser levels' 8x8 blocks: 2 words a row (3 for the reference).
-            if (SAD_INT && SUB_SEARCH) {
-                var acc = 0u;
-                let cstep2 = cstep * 2u;
-                let w42 = w4 * 2u;
-                for (var j = 0; j < 8; j++) {
-                    acc += row16_int(cur_row16(ci), ref_row16(ri, sh));
-                    let sf = f32(lane_sum(acc)) * K16_SUB;
-                    if (sf >= best) { return sf; }
-                    ci += cstep2; ri += w42;
-                }
-                return f32(lane_sum(acc)) * K16_SUB;
-            }
             if (SAD_INT) {
                 var acc = 0u;
                 for (var j = 0; j < 8; j++) {
@@ -517,10 +505,10 @@ fn was_seen(v: vec2<i32>) -> bool {
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>,
         @builtin(local_invocation_index) li: u32) {
-    // pairs: (current, reference, the pair one frame nearer or none) per pair; a dispatch may cover
-    // pairs from P.pad3 on (lib.rs's GIGDENOISE_CHAIN groups them by distance)
+    // pairs: (current, reference, nearer pair or none, forward pair for reverse lookup) per pair;
+    // a dispatch may cover pairs from P.pad3 on (lib.rs's GIGDENOISE_CHAIN groups them by distance)
     let bx = id.x; let by = id.y; let pi = id.z + P.pad3;
-    let cur = slot(pairs[pi * 3u]); let rf = slot(pairs[pi * 3u + 1u]);   // the frames' slots (see slot())
+    let cur = slot(pairs[pi * 4u]); let rf = slot(pairs[pi * 4u + 1u]);   // the frames' slots (see slot())
     tile_x0 = i32(wid.x * WX * 8u) - i32(P.offl);
     tile_y0 = i32(wid.y * WY * 8u) - i32(P.offl);
     if (CUR_TILE) {
@@ -536,8 +524,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
     if (bx >= P.nbxl || by >= P.nbyl || pi >= P.npairs) { return; }
     let ox = i32(bx * 8u) - i32(P.offl);
     let oy0 = i32(by * 8u) - i32(P.offl);
-    let p_cur = pairs[pi * 3u];
-    let p_ref = pairs[pi * 3u + 1u];
+    let p_cur = pairs[pi * 4u];
+    let p_ref = pairs[pi * 4u + 1u];
     let pair_d = u32(abs(i32(p_ref) - i32(p_cur)));
     let pair_side = u32(p_ref > p_cur);
     let row_off = select(0, i32((bx ^ by ^ pair_d ^ pair_side) & 1u), SUB_SEARCH && SAD_INT && P.bsl == 16u);
@@ -564,7 +552,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
     if ((P.pad4 & 1u) == 1u) {
         // Seeded from the pair one frame nearer (already searched, this level): its vector for this
         // block, and that vector scaled to this pair's distance.
-        let pv = pairs[pi * 3u + 2u];
+        let pv = pairs[pi * 4u + 2u];
         if (pv != 0xffffffffu) {
             let qi = pv * P.nbxl * P.nbyl + by * P.nbxl + bx;
             let v1 = vec2<i32>(vx[qi], vy[qi]);

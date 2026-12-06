@@ -95,6 +95,10 @@ pub struct Gpu {
     /// Pre-apply di_decode() to final_yuv's inverse table on the CPU when clog3_io, removing 3 exp2
     /// calls per pixel in final_yuv.wgsl. Intel default; GIGDENOISE_BAKE_DI=0/1.
     bake_di: bool,
+    /// Symmetric frame-pair search: search only forward pairs (t, t+d), cache carried forward pairs
+    /// in FrameStore, and derive backward pairs (ti, ti-d) via search_rev.wgsl. Intel default;
+    /// GIGDENOISE_SYM_SEARCH=0/1 overrides.
+    sym_search: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pub adapter_name: String,
@@ -211,6 +215,7 @@ impl Gpu {
         let sl_half = planes_px && half_px && blur_win
             && std::env::var("GIGDENOISE_SL_HALF").map(|v| v == "1").unwrap_or(info.vendor == 0x8086);
         let bake_di = std::env::var("GIGDENOISE_BAKE_DI").map(|v| v == "1").unwrap_or(info.vendor == 0x8086);
+        let sym_search = std::env::var("GIGDENOISE_SYM_SEARCH").map(|v| v != "0").unwrap_or(info.vendor == 0x8086);
         let degrain_px_shared = planes_px && std::env::var("GIGDENOISE_PX_SHARED").map(|v| v == "1").unwrap_or(info.vendor == 0x8086);
         let mut pipes = std::collections::HashMap::new();
         let mut wg = std::collections::HashMap::new();
@@ -218,6 +223,7 @@ impl Gpu {
             ("forward", include_str!("wgsl/forward.wgsl")),
             ("down", include_str!("wgsl/down.wgsl")),
             ("search", include_str!("wgsl/search.wgsl")),
+            ("search_rev", include_str!("wgsl/search_rev.wgsl")),
             ("pack", include_str!("wgsl/pack.wgsl")),
             ("degrain", if degrain_px_shared { include_str!("wgsl/degrain_px_shared.wgsl") } else if planes_px { include_str!("wgsl/degrain_px.wgsl") } else { include_str!("wgsl/degrain.wgsl") }),
             ("blur", if blur_win { include_str!("wgsl/blur_win.wgsl") } else { include_str!("wgsl/blur.wgsl") }),
@@ -259,11 +265,11 @@ impl Gpu {
                 .unwrap_or(match name {
                     // After the one-pass diagonals and dp4a sums, 16x8 beat 16x4 on an RTX 2070
                     // SUPER (real 4K chunk: 369-372 against 378-381 ms; 16x16 374, 32x8 376, 8x8 377)
-                    "search" if nv => (16, 8),
+                    "search" | "search_rev" if nv => (16, 8),
                     // On Intel Arc 130V, wider horizontal rows match Xe2 SIMD16/32: 32x4 beats 8x8 by
                     // 5-6 % under integer+dp4a search (416 -> 392 ms at 4K; 8x8 stays best for float SAD).
-                    "search" if intel && search_int => (32, 4),
-                    "search" if info.backend == wgpu::Backend::Metal => (16, 4),
+                    "search" | "search_rev" if intel && search_int => (32, 4),
+                    "search" | "search_rev" if info.backend == wgpu::Backend::Metal => (16, 4),
                     // On Intel Arc 130V, 32x4 rows match Xe2 coalescing on forward_yuv (-12 %) and
                     // down (-5 to -12 %), bit-identical (blur4 stays 16x16: 64x4 was slower on 1056-px tiles).
                     "forward_yuv" | "down" if intel => (32, 4),
@@ -388,7 +394,7 @@ impl Gpu {
         // than two (1080p 260 -> 196 ms per 13 frames); at 3200x1800 and 4K one and two were the same.
         // lab/denoisers.py's _gpu_plan budgets the second frame's buffers by the same rule.
         let batch2_px = if info.backend == wgpu::Backend::Metal { 4_000_000 } else { 0 };
-        Ok(Gpu { max_binding, discrete_mem, budget, wg, host, metal_import, planes_px, half_px, blur_win, blur_n, batch2_px, itab2, sl_half, bake_di, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
+        Ok(Gpu { max_binding, discrete_mem, budget, wg, host, metal_import, planes_px, half_px, blur_win, blur_n, batch2_px, itab2, sl_half, bake_di, sym_search, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
     }
 
     /// A storage buffer holding `bytes`, at least one word long: a binding can't be empty, which a
@@ -771,7 +777,16 @@ struct FrameStore {
     base: usize,                        // slot of the last call's frame 0
     last_t: usize,                      // frames in the last call
     hashes: Vec<u64>,                   // per slot; 0 = empty
+    mv_key: Option<(u32, u32, usize, u32, bool)>,  // (nbx, nby, tr, range, polish) for cached forward MVs
+    mv_cap: usize,
+    mv_bufs: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)>,
+    mv_tokens: Vec<u64>,
+    mv_bytes: u64,
     bytes: u64,
+}
+
+fn pair_token(a: u64, b: u64) -> u64 {
+    (a.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b.rotate_left(17)) | 1
 }
 
 thread_local! {
@@ -819,7 +834,11 @@ impl FrameStore {
         let dims = level_dims(w as u32, h as u32);
         let pyr = dims[1..].iter().map(|&(wl, hl)| alloc((wl * hl) as usize * ring)).collect();
         let packed = dims.iter().map(|&(wl, hl)| alloc(packed_words(wl, hl) * ring)).collect();
-        FrameStore { key: (h, w, gpu.planes_px, gpu.half_px), ring, planes, pyr, packed, base: 0, last_t: 0, hashes: vec![0; ring], bytes }
+        FrameStore {
+            key: (h, w, gpu.planes_px, gpu.half_px), ring, planes, pyr, packed,
+            base: 0, last_t: 0, hashes: vec![0; ring],
+            mv_key: None, mv_cap: 0, mv_bufs: None, mv_tokens: Vec::new(), mv_bytes: 0, bytes,
+        }
     }
 }
 
@@ -872,42 +891,17 @@ pub fn run(
     // context frames either side are searched only as references. In the clip tool's 24-frame
     // calls with 12 kept, that is 144 pairs instead of 204.
     let ot_frames = match &io { Io::Rgb { out, .. } => out.dim().0, Io::Yuv { oy, .. } => oy.dim().0 };
-    // Each pair is (current frame, reference, the pair one frame nearer on the same side or
-    // u32::MAX). Chained search (default since 2026-12-02; GIGDENOISE_CHAIN=0 for the old search):
-    // pairs ordered by distance, the coarse levels searched for the nearest pairs only, and each
-    // farther pair's full-resolution search seeded from the nearer pair's vectors instead
-    // (search.wgsl, P.pad4). 4 % faster at 4K on the RTX 2070 SUPER and slightly better on both
-    // quality guards (records/speed_log.md).
+    // Chained search (default since 2026-12-02; GIGDENOISE_CHAIN=0 for the old search): pairs
+    // ordered by distance, coarse levels searched for nearest pairs only, farther pairs seeded
+    // from nearer pairs. Symmetric search (GIGDENOISE_SYM_SEARCH=1/2): search only forward pairs
+    // (t, t+d), cache carried forward pairs in FrameStore, and derive backward pairs (ti, ti-d)
+    // via reverse lookup (+ optional 1-step diamond when =2).
     let chain = std::env::var("GIGDENOISE_CHAIN").map(|v| v != "0").unwrap_or(true);
-    let mut pairs: Vec<u32> = vec![];
-    let mut lookup: Vec<i32> = vec![-1; t_len * 2 * tr];
-    let mut groups: Vec<(u32, u32)> = vec![];      // with chain: (first pair, pairs) per distance
-    let mut add = |pairs: &mut Vec<u32>, ti: usize, d: usize| {
-        for (s, side) in [(0usize, -1isize), (1, 1)] {
-            let r = ti as isize + side * d as isize;
-            if r >= 0 && (r as usize) < t_len {
-                let prev = if d > 1 { lookup[ti * 2 * tr + 2 * (d - 2) + s] } else { -1 };
-                lookup[ti * 2 * tr + 2 * (d - 1) + s] = (pairs.len() / 3) as i32;
-                pairs.extend([ti as u32, r as u32, if prev >= 0 { prev as u32 } else { u32::MAX }]);
-            }
-        }
-    };
-    if chain {
-        for d in 1..=tr {
-            let g0 = (pairs.len() / 3) as u32;
-            for ti in crop.0..crop.0 + ot_frames { add(&mut pairs, ti, d); }
-            groups.push((g0, (pairs.len() / 3) as u32 - g0));
-        }
-    } else {
-        for ti in crop.0..crop.0 + ot_frames {
-            for d in 1..=tr { add(&mut pairs, ti, d); }
-        }
-    }
-    let npairs = (pairs.len() / 3) as u32;
+    let use_sym = gpu.sym_search && chain && tr > 0;
     let fwd_n = (fwd_tab.len() / 3) as u32;
     let inv_n = (inv_tab.len() / 3) as u32;
     let mut base = Params {
-        w: ww, h: hh, t, tr: tr as u32, light_tr: light_tr as u32, nbx, nby, npairs,
+        w: ww, h: hh, t, tr: tr as u32, light_tr: light_tr as u32, nbx, nby, npairs: 0,
         th_y, th_c, tex_lo, tex_hi, fwd_lo, fwd_step, fwd_n, inv_n,
         inv_lo: [inv_lo[0], inv_lo[1], inv_lo[2], 0.0],
         inv_step: [inv_step[0], inv_step[1], inv_step[2], 1.0],
@@ -991,8 +985,6 @@ pub fn run(
     } else if bake_di_now {
         gpu.storage(bytemuck::cast_slice(itab_src))
     } else { b_itab.clone() };
-    let b_pairs = gpu.storage(bytemuck::cast_slice(&pairs));
-    let b_lookup = gpu.storage(bytemuck::cast_slice(&lookup));
     // The opponent planes: three [T][H][W] buffers (one 36-frame 4K window is 1.2 GB a plane, inside
     // the 2 GB binding limit), plane 0 also serving as the level-0 brightness the pyramid is built
     // from (it used to be a separate copy); or with planes_px (Metal) one [T][H][W][4] buffer plus
@@ -1001,6 +993,7 @@ pub fn run(
     // frames carried over from the last call are already in it (see FrameStore).
     let mut store: Option<FrameStore> = None;
     let mut carry = 0usize;
+    let mut frame_hashes: Vec<u64> = Vec::new();
     if let (Some(c), None) = (stream, &in_import) {
         // The ring holds as many frames as the call (what the planner budgeted for): a clip's first
         // call is shorter (no frames carried), so the second rebuilds it once, at full size.
@@ -1025,8 +1018,145 @@ pub fn run(
         (st.base, st.last_t) = (b0, t_len);
         (base.pad5, base.pad6) = (st.ring as u32, b0 as u32);
         carry = c;
+        frame_hashes = hashes;
         store = Some(st);
     }
+    // Build pairs [cur, ref, prev, fwd_pi], per-frame lookup, and distance groups.
+    let mut pairs: Vec<u32> = vec![];
+    let mut lookup: Vec<i32> = vec![-1; t_len * 2 * tr];
+    let mut groups: Vec<(u32, u32)> = vec![];      // forward/regular chained groups by distance
+    let mut bwd_span: (u32, u32) = (0, 0);         // symmetric backward pairs (g0, count), single dispatch
+    let mut cached_copies: Vec<(usize, u32)> = vec![]; // (src_mv_slot, dst_pi)
+    let mut save_fwd: Vec<(u64, u32)> = vec![];    // (pair_token, src_pi) to persist in FrameStore
+    let mv_key = (nbx, nby, tr, range, polish);
+    if use_sym {
+        let mut cache_map: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        if let Some(st) = &store {
+            if st.mv_key == Some(mv_key) {
+                for (slot, &tok) in st.mv_tokens.iter().enumerate() {
+                    if tok != 0 { cache_map.insert(tok, slot); }
+                }
+            }
+        }
+        let mut need = vec![vec![false; t_len]; tr + 1];
+        let mut is_cached: Vec<Vec<Option<usize>>> = vec![vec![None; t_len]; tr + 1];
+        for d in 1..=tr {
+            if t_len > d {
+                let t0 = crop.0.saturating_sub(d);
+                let t1 = (crop.0 + ot_frames).min(t_len - d);
+                for tf in t0..t1 { need[d][tf] = true; }
+            }
+        }
+        for d in (1..=tr).rev() {
+            for tf in 0..t_len {
+                if need[d][tf] {
+                    let hit = if !frame_hashes.is_empty() {
+                        cache_map.get(&pair_token(frame_hashes[tf], frame_hashes[tf + d])).copied()
+                    } else { None };
+                    if hit.is_some() {
+                        is_cached[d][tf] = hit;
+                    } else if d > 1 {
+                        need[d - 1][tf] = true;
+                    }
+                }
+            }
+        }
+        let mut fwd_pi = vec![vec![-1i32; t_len]; tr + 1];
+        // 1. Fresh d=1 forward pairs first (indices 0..gn so coarse pyramid cvx/cvy matches 1-to-1)
+        let g0 = (pairs.len() / 4) as u32;
+        for tf in 0..t_len {
+            if need[1][tf] && is_cached[1][tf].is_none() {
+                let pi = (pairs.len() / 4) as u32;
+                fwd_pi[1][tf] = pi as i32;
+                if tf >= crop.0 && tf < crop.0 + ot_frames {
+                    lookup[tf * 2 * tr + 1] = pi as i32;
+                }
+                pairs.extend([tf as u32, (tf + 1) as u32, u32::MAX, u32::MAX]);
+            }
+        }
+        groups.push((g0, (pairs.len() / 4) as u32 - g0));
+        // 2. Cached forward pairs (any d=1..=tr), copied from FrameStore before l==0 search
+        for d in 1..=tr {
+            for tf in 0..t_len {
+                if let Some(src_slot) = is_cached[d][tf] {
+                    let pi = (pairs.len() / 4) as u32;
+                    fwd_pi[d][tf] = pi as i32;
+                    if tf >= crop.0 && tf < crop.0 + ot_frames {
+                        lookup[tf * 2 * tr + 2 * (d - 1) + 1] = pi as i32;
+                    }
+                    pairs.extend([tf as u32, (tf + d) as u32, u32::MAX, u32::MAX]);
+                    cached_copies.push((src_slot, pi));
+                }
+            }
+        }
+        // 3. Fresh d=2..=tr forward pairs, each chained from (tf, tf + d - 1)
+        for d in 2..=tr {
+            let g0 = (pairs.len() / 4) as u32;
+            for tf in 0..t_len {
+                if need[d][tf] && is_cached[d][tf].is_none() {
+                    let prev = fwd_pi[d - 1][tf];
+                    let pi = (pairs.len() / 4) as u32;
+                    fwd_pi[d][tf] = pi as i32;
+                    if tf >= crop.0 && tf < crop.0 + ot_frames {
+                        lookup[tf * 2 * tr + 2 * (d - 1) + 1] = pi as i32;
+                    }
+                    pairs.extend([tf as u32, (tf + d) as u32, if prev >= 0 { prev as u32 } else { u32::MAX }, u32::MAX]);
+                }
+            }
+            groups.push((g0, (pairs.len() / 4) as u32 - g0));
+        }
+        // Collect forward pairs inside the tail overlap [t_len - 2*tr .. t_len) to cache for next chunk
+        if !frame_hashes.is_empty() {
+            let keep0 = t_len.saturating_sub(2 * tr);
+            for d in 1..=tr {
+                for tf in keep0..t_len {
+                    if fwd_pi[d][tf] >= 0 {
+                        save_fwd.push((pair_token(frame_hashes[tf], frame_hashes[tf + d]), fwd_pi[d][tf] as u32));
+                    }
+                }
+            }
+        }
+        // 4. Backward pairs (ti, ti - d) for output frames, derived from forward (ti - d, ti) in one dispatch
+        let bwd0 = (pairs.len() / 4) as u32;
+        for d in 1..=tr {
+            for ti in crop.0..crop.0 + ot_frames {
+                if ti >= d {
+                    let fpi = fwd_pi[d][ti - d];
+                    debug_assert!(fpi >= 0);
+                    let pi = (pairs.len() / 4) as u32;
+                    lookup[ti * 2 * tr + 2 * (d - 1)] = pi as i32;
+                    pairs.extend([ti as u32, (ti - d) as u32, u32::MAX, fpi as u32]);
+                }
+            }
+        }
+        bwd_span = (bwd0, (pairs.len() / 4) as u32 - bwd0);
+    } else {
+        let mut add = |pairs: &mut Vec<u32>, ti: usize, d: usize| {
+            for (s, side) in [(0usize, -1isize), (1, 1)] {
+                let r = ti as isize + side * d as isize;
+                if r >= 0 && (r as usize) < t_len {
+                    let prev = if d > 1 { lookup[ti * 2 * tr + 2 * (d - 2) + s] } else { -1 };
+                    lookup[ti * 2 * tr + 2 * (d - 1) + s] = (pairs.len() / 4) as i32;
+                    pairs.extend([ti as u32, r as u32, if prev >= 0 { prev as u32 } else { u32::MAX }, u32::MAX]);
+                }
+            }
+        };
+        if chain {
+            for d in 1..=tr {
+                let g0 = (pairs.len() / 4) as u32;
+                for ti in crop.0..crop.0 + ot_frames { add(&mut pairs, ti, d); }
+                groups.push((g0, (pairs.len() / 4) as u32 - g0));
+            }
+        } else {
+            for ti in crop.0..crop.0 + ot_frames {
+                for d in 1..=tr { add(&mut pairs, ti, d); }
+            }
+        }
+    }
+    let npairs = (pairs.len() / 4) as u32;
+    base.npairs = npairs;
+    let b_pairs = gpu.storage(bytemuck::cast_slice(&pairs));
+    let b_lookup = gpu.storage(bytemuck::cast_slice(&lookup));
     let one_plane = t_len * h * w;
     let (b_planes, levels0, b_pl2) = if let Some(st) = &store {
         (st.planes.0.clone(), st.planes.1.clone(), st.planes.2.clone())
@@ -1110,6 +1240,20 @@ pub fn run(
         };
         // lum twice: as words (binding 1) and as pairs of words (binding 8)
         if chain && l == 0 && !groups.is_empty() {
+            let pair_bytes = (nbxl as u64) * (nbyl as u64) * 4;
+            if !cached_copies.is_empty() {
+                if let Some(st) = &store {
+                    if let Some((mvx, mvy, msad)) = &st.mv_bufs {
+                        for &(src_slot, dst_pi) in &cached_copies {
+                            let src_off = src_slot as u64 * pair_bytes;
+                            let dst_off = dst_pi as u64 * pair_bytes;
+                            enc.copy_buffer_to_buffer(mvx, src_off, &bvx, dst_off, pair_bytes);
+                            enc.copy_buffer_to_buffer(mvy, src_off, &bvy, dst_off, pair_bytes);
+                            enc.copy_buffer_to_buffer(msad, src_off, &bsad, dst_off, pair_bytes);
+                        }
+                    }
+                }
+            }
             // nearest pairs from the coarse levels, then each distance from the one before
             for (gi, &(g0, gn)) in groups.iter().enumerate() {
                 if gn == 0 { continue; }
@@ -1117,6 +1261,47 @@ pub fn run(
                 q.pad3 = g0; q.npairs = g0 + gn;
                 if gi > 0 { q.has_coarse = 0; q.pad4 |= 1; }
                 gpu.dispatch(&mut enc, "search", &q, &[lum, &b_pairs, cvx, cvy, &bvx, &bvy, &bsad, lum], nbxl, nbyl, gn);
+            }
+            if use_sym {
+                // Save tail overlap forward pairs into FrameStore for the next streaming chunk.
+                if let Some(st) = &mut store {
+                    if !save_fwd.is_empty() {
+                        let need_cap = save_fwd.len().max(tr * (3 * tr - 1) / 2);
+                        if st.mv_key != Some(mv_key) || st.mv_cap < need_cap || st.mv_bufs.is_none() {
+                            st.bytes = st.bytes.saturating_sub(st.mv_bytes);
+                            let sz = (need_cap as u64) * pair_bytes;
+                            let mk = || gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: None, size: sz.max(4),
+                                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            });
+                            st.mv_bufs = Some((mk(), mk(), mk()));
+                            st.mv_cap = need_cap;
+                            st.mv_bytes = 3 * sz.max(4);
+                            st.bytes += st.mv_bytes;
+                            st.mv_key = Some(mv_key);
+                        }
+                        st.mv_tokens.clear();
+                        st.mv_tokens.resize(st.mv_cap, 0);
+                        if let Some((mvx, mvy, msad)) = &st.mv_bufs {
+                            for (dst_slot, &(tok, src_pi)) in save_fwd.iter().enumerate() {
+                                let src_off = src_pi as u64 * pair_bytes;
+                                let dst_off = dst_slot as u64 * pair_bytes;
+                                enc.copy_buffer_to_buffer(&bvx, src_off, mvx, dst_off, pair_bytes);
+                                enc.copy_buffer_to_buffer(&bvy, src_off, mvy, dst_off, pair_bytes);
+                                enc.copy_buffer_to_buffer(&bsad, src_off, msad, dst_off, pair_bytes);
+                                st.mv_tokens[dst_slot] = tok;
+                            }
+                        }
+                    }
+                }
+                // Backward pairs derived from forward pairs in one barrier-free search_rev dispatch.
+                if bwd_span.1 > 0 {
+                    let mut q = p;
+                    q.pad3 = bwd_span.0; q.npairs = bwd_span.0 + bwd_span.1;
+                    q.has_coarse = 0;
+                    gpu.dispatch(&mut enc, "search_rev", &q, &[lum, &b_pairs, &bvx, &bvy, &bsad, lum], nbxl, nbyl, bwd_span.1);
+                }
             }
         } else {
             gpu.dispatch(&mut enc, "search", &p, &[lum, &b_pairs, cvx, cvy, &bvx, &bvy, &bsad, lum], nbxl, nbyl, np_l);
