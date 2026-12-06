@@ -342,8 +342,8 @@ change and should be re-checked after merging:
    `light`/`medium`/`strong`). Rationale: all tiers share the same detail-preservation target
    (`quality.py --vs base` within 0.02 dB on scenes B/C and +0.26 dB on scene A) and trade off
    denoising strength against speed, without mixing a speed name (`fast`) into strength names.
-7. **New Intel-default GPU wins (Rounds 22–24, gated behind `info.vendor == 0x8086`, overridable
-   for PC/Mac testing):**
+7. **New Intel-default GPU wins (Rounds 22–26, gated behind `info.vendor == 0x8086` except bit-identical
+   `one_lum`, overridable for PC/Mac testing):**
    - `GIGDENOISE_SUB_SEARCH=1` (`search.wgsl`): alternating `(bx ^ by ^ pair_d ^ pair_side) & 1`
      2:1 row-subsampled 16x16 search + complementary 8-row exact final SAD + halved diamond range
      for chained `d >= 3` (4K search L0 384 -> 166 ms, 2.3x faster; `quality.py` A +0.26 / B -0.008 /
@@ -355,6 +355,24 @@ change and should be re-checked after merging:
    - `GIGDENOISE_PX_SHARED=1` (`degrain_px_shared.wgsl`): Intel-only `f16` refs-outer 4-block
      sample-sharing + prefix-sum split (`degrain` 5.11 -> 4.28 s on real 4K, -16.2 %; Metal keeps
      blocks-outer `degrain_px.wgsl`).
-8. **Full round-by-round record** (Rounds 1-24, reaching **14–15 / 16 / 17 fps** across
-   `strong`/`medium`/`light` at 4K and **0.0060 s/MP / 80 fps** at 1080p on Intel Arc 130V) is in
+   - `GIGDENOISE_SYM_SEARCH=1` (`lib.rs`, `search_rev.wgsl`): symmetric frame-pair search — searches
+     only forward pairs `(t, t+d)`, caches carried forward MVs in `FrameStore` (halving `search_w3840`
+     4.14 -> 2.05 s and coarse pyramid -42 %), and derives all backward pairs `(ti, ti-d)` in a single
+     barrier-free `search_rev.wgsl` dispatch (fused 2-candidate 16-row SAD scoring inverse-warped `-f1`
+     and `-f0`/`(0,0)`). Total 4K search -31 %, +6.6–10.2 % real 4K `strong`, 0-code chunk diff, and
+     **improved** `quality.py --vs base` across all 3 scenes (A +0.476, B -0.003, C -0.008 dB; **worth
+     trying on PC and Mac too!**). Note: `pairs` stride changed from 3 to 4 `u32`s and a bug in `search.wgsl`
+     `b == 8` (coarse levels) under `SUB_SEARCH` was fixed.
+   - `GIGDENOISE_HALF_ENERGY=1` (`blur4.wgsl`, `final_yuv.wgsl`, `final.wgsl`, `lib.rs`): fuses 2x2
+     downsample directly into `blur4y(hp=true)` (coalesced `vec2<f32>` writes), runs `energy_sigma` at
+     half-res with variance-matched sigma (`sqrt(sigma^2 - 0.5)/2`), and reads nearest-neighbor in
+     `final`/`final_yuv` (isolated 4K `blur` 52.6 -> 31.7 ms, -39.7 %; real 4K `blur` 1.28 -> 0.67 s,
+     -47 %; `quality.py` B 0.000 / C -0.008 dB OK).
+   - `GIGDENOISE_ONE_LUM=1` (`forward.wgsl`, `forward_yuv.wgsl`, `down.wgsl`, `pack.wgsl`, `lib.rs`,
+     bit-identical): whenever `planes_px && per == 1` (copied-in frames), runs `forward -> pack -> down`
+     per frame with 1-frame scratch buffers for `lum0` and `pyr`, freeing **~1.06 GB VRAM** in
+     `FrameStore` at 4K (unchanged on Metal `v210_import` where `per == t_len`, and Nvidia where
+     `planes_px == false`).
+8. **Full round-by-round record** (Rounds 1-26, reaching **15–17.7 / 16–18.3 / 16–20.8 fps** across
+   `strong`/`medium`/`light` at 4K and **0.0054 s/MP / 92.7 fps** at 1080p on Intel Arc 130V) is in
    `records/speed_log.md` under "GPU speed climb on the Intel Arc 130V laptop, again (2026-12-05)".

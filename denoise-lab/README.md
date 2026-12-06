@@ -54,9 +54,9 @@ M1 Pro 2026-12-05, PC 2026-12-04; `records/speed_log.md`):
 
 | `--preset` | temporal radius | 4K on the Intel Arc 130V | 4K on the M1 Pro | 4K on the PC | noise removed |
 |---|---|---|---|---|---|
-| `strong` (default) | 6 frames each side | about 14–15 fps | about 19 fps | about 40 fps | as tuned |
-| `medium` | 4 frames each side | about 16 fps | about 25 fps, faster than real time | about 49 fps | about 1 dB less |
-| `light` | 3 frames each side | about 17 fps | about 29 fps | about 54 fps | about 1.75 dB less |
+| `strong` (default) | 6 frames each side | about 15–17 fps | about 19 fps | about 40 fps | as tuned |
+| `medium` | 4 frames each side | about 16–18 fps | about 25 fps, faster than real time | about 49 fps | about 1 dB less |
+| `light` | 3 frames each side | about 16–21 fps | about 29 fps | about 54 fps | about 1.75 dB less |
 
 The lighter presets leave a little more grain in flat areas while preserving detail identically; none
 showed smearing or ghosting on moving detail. The preset is recorded in each file's comment tag.
@@ -80,10 +80,12 @@ whole clip, faster than real time (a minute of 23.976 fps footage in about 44 s;
 the time is spent in GPU calls (denoising and ProRes coding), with decoding on the CPU's Intel
 graphics running alongside. On an M1 Pro MacBook (16 GB), 4K is about
 14 frames a second at full strength (2026-12-05). On an Intel Core Ultra 5 226V laptop with Arc 130V
-integrated graphics (16 GB, Linux Vulkan, plugged in and in performance mode), 4K is about 14–15 fps
-at strong, 16 at medium and 17 at light with `prores_aw` on the CPU, 1-piece 4K frame ring (`k = 12`,
-~5.2 GB peak RSS), alternating 2:1 subsampled dp4a search, packed `f16` planes/intermediates and
-baked `di_decode` LUT (2026-12-06). The camera's samples go to the GPU as they are and
+integrated graphics (16 GB, Linux Vulkan, plugged in and in performance mode), 4K is about 15–17 fps
+at strong (peak 17.7), 16–18 at medium and 16–21 at light (depending on thermal headroom) with
+`prores_aw` on the CPU, 1-piece 4K frame ring (`k = 12`, ~5.1 GB peak RSS with 1-frame `lum0`/pyramid
+streaming), symmetric frame-pair search with cached forward MVs, alternating 2:1 subsampled dp4a
+search, packed `f16` planes/intermediates, fused half-res energy blur and baked `di_decode` LUT
+(2026-12-06). The camera's samples go to the GPU as they are and
 come back as the editing codec's, so the CPU only decodes and encodes. The denoised picture
 matches what `gpu_blend_yuv` gives for the whole clip at once, frame for frame
 (`tests/test_denoise_clip.py`).
