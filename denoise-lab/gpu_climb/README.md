@@ -318,7 +318,19 @@ change and should be re-checked after merging:
 3. **Vulkan `v210` in-place import under opt-in `GIGDENOISE_IMPORT=1`** (`gpu/src/lib.rs`): off by
    default on Vulkan, unchanged on Metal. On Intel Arc Linux it was 6/6 stable (0 crashes) but
    14-18 % slower at 4K than copying, so it remains opt-in.
-4. **Full round-by-round record** (including rejected experiments: `SEARCH_INT`/`DOT4`, `STRIP` on
-   narrow tiles, `16x8` search WG, `BATCH_FRAMES=2`, `ITAB2`, `COPY_THREADS`, Linux VAAPI decode,
-   split-loop `degrain`, duplicate-predictor skip in `search`, and Vulkan zero-copy) is in
+4. **Improved `gpu/src/wgsl/degrain_px.wgsl`** (2026-12-06, Session 2): split the `k` loop at
+   `nk_light = min(nk, 2*light_tr)` so the light average folds in as a prefix sum (drops 5 live
+   accumulator registers and the per-`k` branch; 4K `degrain_px` 232 -> 224 ms on Intel Arc,
+   `quality.py` 0.000 dB), replaced `tab: array<vec4<f32>, 128>` (`bitcast<f32>` of integer motion
+   vectors) with separate `g_vec: array<vec2<i32>, 128>` and `g_wt: array<vec2<f32>, 128>` arrays
+   (avoids Vulkan subnormal flushing), and added `STRIP`/`STRIP_MIN_W` (0 on Metal, no-op there).
+   **Please re-check on the Mac** (`climb.py --vs` and `tests/test_denoise_clip.py`) since Metal
+   uses `degrain_px.wgsl` by default — the prefix-sum split should either match or slightly speed up
+   Metal too.
+5. **Intel-only Session 2 additions (`info.vendor == 0x8086` in `gpu/src/lib.rs`):** `forward_yuv` and
+   `down` default to `(32, 4)` workgroups (bit-identical, -12.7 % `forward_yuv`, -5 to -12 % `down`);
+   when opt-in `GIGDENOISE_SEARCH_INT=1` is set on Intel, `dot4` (`dot4U8Packed`) and `(32, 4)`
+   search workgroups turn on automatically (4K search L0 492 -> 392 ms, -20 %).
+6. **Full round-by-round record** (Rounds 1-21, including the opt-in quality-neutral 1-piece stack
+   reaching 10.1 / 13.3 / 13.7 / 15.8 fps across `full`/`fast`/`medium`/`light` at 5.1 GB RSS) is in
    `records/speed_log.md` under "GPU speed climb on the Intel Arc 130V laptop, again (2026-12-05)".

@@ -226,13 +226,30 @@ impl Gpu {
             // GIGDENOISE_WG_<stage>="x,y" overrides, for measuring.
             let nv = info.vendor == 0x10de;
             let intel = info.vendor == 0x8086;
+            // Integer SADs on the packed bytes and reference rows read in pairs of words (see
+            // search.wgsl), and with them the one-pass neighbour sums back on: search 50 % faster
+            // on an M1 Pro and 15 % on an RTX 2070 SUPER (47 -> 40 ms at 1080p; whole run 3-9 %,
+            // quality and real-footage gain unchanged). On Intel Arc 130V with dot4 + 32x4 search,
+            // 4K search L0 drops 492 -> 392 ms (-20 %, +0.001/0.000/0.000 dB on quality.py), kept
+            // opt-in until the user approves output-changing tie-breaks. GIGDENOISE_SEARCH_INT=0/1 overrides.
+            let search_int = std::env::var("GIGDENOISE_SEARCH_INT").map(|v| v == "1").unwrap_or(info.backend == wgpu::Backend::Metal || nv);
+            // The integer SADs' byte sums with dot4U8Packed (dp4a): full-resolution search 9 % faster
+            // on an RTX 2070 SUPER and 13 % faster on Intel Arc 130V, same integer totals. Metal has no
+            // such instruction (naga would emulate it). GIGDENOISE_SEARCH_DOT4=0/1 overrides.
+            let dot4 = search_int && std::env::var("GIGDENOISE_SEARCH_DOT4").map(|v| v == "1").unwrap_or(nv || intel);
             let shape: (u32, u32) = std::env::var(format!("GIGDENOISE_WG_{name}")).ok()
                 .and_then(|v| { let (a, b) = v.split_once(',')?; Some((a.parse().ok()?, b.parse().ok()?)) })
                 .unwrap_or(match name {
                     // After the one-pass diagonals and dp4a sums, 16x8 beat 16x4 on an RTX 2070
                     // SUPER (real 4K chunk: 369-372 against 378-381 ms; 16x16 374, 32x8 376, 8x8 377)
                     "search" if nv => (16, 8),
+                    // On Intel Arc 130V, wider horizontal rows match Xe2 SIMD16/32: 32x4 beats 8x8 by
+                    // 5-6 % under integer+dp4a search (416 -> 392 ms at 4K; 8x8 stays best for float SAD).
+                    "search" if intel && search_int => (32, 4),
                     "search" if info.backend == wgpu::Backend::Metal => (16, 4),
+                    // On Intel Arc 130V, 32x4 rows match Xe2 coalescing on forward_yuv (-12 %) and
+                    // down (-5 to -12 %), bit-identical (blur4 stays 16x16: 64x4 was slower on 1056-px tiles).
+                    "forward_yuv" | "down" if intel => (32, 4),
                     // 256-thread workgroups made blur4's y pass twice as fast as 64 or 128 threads on
                     // an M1 Pro, whatever their shape; its x pass is the same either way.
                     "blur4x" | "blur4y" => (16, 16),
@@ -247,16 +264,6 @@ impl Gpu {
             // by default. GIGDENOISE_SEARCH_TILE=0/1 overrides.
             let metal = info.backend == wgpu::Backend::Metal && std::env::var_os("GIGDENOISE_SEARCH_PLAIN").is_none_or(|v| v != "0");
             let cur_tile = std::env::var("GIGDENOISE_SEARCH_TILE").map(|v| v == "1").unwrap_or(nv);
-            // Integer SADs on the packed bytes and reference rows read in pairs of words (see
-            // search.wgsl), and with them the one-pass neighbour sums back on: search 50 % faster
-            // on an M1 Pro and 15 % on an RTX 2070 SUPER (47 -> 40 ms at 1080p; whole run 3-9 %,
-            // quality and real-footage gain unchanged); untried on Intel, so Metal and Nvidia only.
-            // GIGDENOISE_SEARCH_INT=0/1 overrides.
-            let search_int = std::env::var("GIGDENOISE_SEARCH_INT").map(|v| v == "1").unwrap_or(info.backend == wgpu::Backend::Metal || nv);
-            // The integer SADs' byte sums with dot4U8Packed (dp4a): full-resolution search 9 % faster
-            // on an RTX 2070 SUPER, same totals. Nvidia only: Metal has no such instruction (naga
-            // would emulate it). GIGDENOISE_SEARCH_DOT4=0/1 overrides.
-            let dot4 = search_int && std::env::var("GIGDENOISE_SEARCH_DOT4").map(|v| v == "1").unwrap_or(nv);
             // The averaging's cells taken in vertical strips of this many (see degrain.wgsl): on an
             // RTX 2070 SUPER a one-tile 4K chunk's averaging took 271 ms row by row, 182 in strips of
             // 32 (12: 205, 16: 192, 24: 186, 64: 194), same output. Untried elsewhere.

@@ -1680,3 +1680,34 @@ With opt-in `GIGDENOISE_CLIP_K=12 GIGDENOISE_MEM_MB=4096` (1-piece untiled f32 +
 wide `STRIP=32`), `fast` reaches **9.35-11.23 fps (mean 10.31 fps, +79 % over interleaved start)**
 while cutting peak RSS from 6.7 to 5.3 GB and eliminating 4-tile seams (`quality.py` 0.000 dB).
 Both `tests/test_clip_noise.py` and `tests/test_denoise_clip.py` pass on `5369bc6`.
+
+### Session 2 on the Intel Arc 130V laptop (2026-12-06, Rounds 13-21, synergies & quality-neutral stack)
+
+Continued on `gemini/speed-arc` after a clean reboot, combining per-stage GPU profiling with theoretical
+Xe2 hardware checks (register pressure / GRF occupancy, SIMD16/32 row coalescing, and coupled opt-in synergies).
+
+| Round | Change | Stage / clip result | Output | Result |
+|---|---|---|---|---|
+| 13 | `search.wgsl` 64-bit `lum2` `cur_row` + incremental `L/M/R` alignment; peeled `nbr8` | Scene C: 102.2 vs 102.8 ms (flat); peeled 106.0 ms (slower) | bit-identical | not kept |
+| 14 | `degrain.wgsl` workgroup SLM patch cache (`g_patch[144]`) | Scene C 65.7 -> 96.3 ms; real 4K `degrain` 11.47 -> 12.84 s; `fast` 8.90 -> 8.27 fps (-7 %) | bit-identical | not kept (L1/L2 beats SLM everywhere on Xe2) |
+| 15 | ffmpeg decode/encode thread caps (`4/4`, `4/2`, `1/2`) | Peak RSS 6.65 -> 5.74 / 5.48 / 4.61 GB (-0.9 to -2.1 GB), but `fast` 9.49 -> 9.22 / 9.03 fps | bit-identical | not kept |
+| 16 | Intel Xe2 wide workgroups (`forward_yuv`/`down` `32x4`, `blur4` `64x4`) + single-read `v210` | Real 4K `forward_yuv` 1.82 -> **1.59 s (-12.7 %)**, `down` 0.32 -> **0.28-0.31 s (-5 to -12 %)**; `blur4=(64,4)` won synthetic (63.5 -> 59.7 ms) but regressed tiled 4K (+17 % blur); single-read `v210` flat at `32x4` (0.949 -> 0.939 s) | bit-identical | `forward_yuv`/`down` `(32,4)` **kept** on Intel; `blur4` stays `(16,16)` |
+| 17 | `degrain` register-pressure analysis + improved `degrain_px.wgsl` (prefix-sum `nk_light` split, `g_vec`/`g_wt` no `bitcast<f32>`, wide `STRIP`) | Combining `f16` with `degrain.wgsl`'s 4-block refs-outer loop regressed 4K `degrain` 231 -> 325 ms (+41 %, GRF spill/Large-GRF cliff). Improved `degrain_px.wgsl`: synthetic 4K 305.8 -> **223.9 ms (-26.8 %, vs 232.1 stock `degrain_px`)**, real 4K `degrain` 8.50 -> **5.85 s (-31.2 %)** (`4.62 s` 1-piece). Planar blocks-outer won synthetic (305.8 -> 270.4 ms) but lost on real 4K (8.33 -> 8.80 s) | `degrain_px`: `quality.py` 0.000 dB, real 4K PSNR 76.41 dB | improved `degrain_px.wgsl` **kept** (stays opt-in on Intel via `GIGDENOISE_DEGRAIN=px`) |
+| 18-19 | `SEARCH_INT=1` + `DOT4=1` + `WG_search=32x4` synergy; `nbr8` single-unpack; `final_yuv 16x4` | Isolated 4K `search` L0: 492.2 -> 414.6 (`INT+DOT4`) -> **392.5 ms (`32x4`, -20 %)**, coarse 18.4 -> **12.5 ms (-32 %)**; real 10 s 1-piece `search_w3840` 7.30 -> **6.85 s (-6.2 %)**; `final_yuv 16x4` slower (1.62 -> 1.79 s); `nbr8` single-unpack regressed real 4K | `SEARCH_INT+DOT4`: `quality.py` +0.001 / 0.000 / 0.000 dB OK | Intel `SEARCH_INT=1` now auto-enables `dot4` + `(32,4)` WG (stays opt-in on Intel) |
+| 20 | Bit-identical `pl12` (`vec2<f32>` packed U/V chroma, 2 buffers, exact 12 B/px) | Synthetic 4K `degrain` 302.0 -> 324.1 ms (+7.3 % slower); real 10 s 4K `degrain` 8.36 vs 8.37 s (flat) | bit-identical (`0.00e+00`) | not kept (reverted) |
+| 21 | Confirmation: bit-identical default (`climb.py` 0.00e+00, 1080p 0.0103 / 4K 0.0110 s/MP, MD5 `7073e240...`, both tests pass) + full unprofiled 20 s 4-preset benchmark of opt-in quality-neutral stack | See table below | `quality.py` +0.001 / 0.000 / 0.000 dB OK | **kept** |
+
+Full unprofiled 20 s 4-preset benchmark on `annlui_C028_20s.mp4` (`prores-fast`) stacking the three
+quality-neutral opt-in switches (`GIGDENOISE_SEARCH_INT=1 GIGDENOISE_DEGRAIN=px GIGDENOISE_CLIP_K=12 GIGDENOISE_MEM_MB=4096` —
+note `SEARCH_INT=1` on Intel now automatically uses `dot4` + `32x4` search WG, and `DEGRAIN=px` uses
+the prefix-sum `f16` `degrain_px.wgsl` + wide `STRIP=32`), two runs each:
+
+| preset | start `8a80f6e` (fps) | bit-identical default (fps) | opt-in 1-piece quality-neutral (fps) | gain vs start | peak RSS |
+|---|---|---|---|---|---|
+| `full` | 4.74 | 7.07 (+49 %) | **10.34 / 9.89** (mean **10.12**) | **+114 % (2.14x)** | 5.3 GB (-1.3 GB) |
+| `fast` | 5.76 | 8.90 (+55 %) | **14.03 / 12.49** (mean **13.26**) | **+130 % (2.30x)** | 5.1-5.4 GB (-1.4 GB) |
+| `medium` | 6.89 | 10.99 (+60 %) | **13.38 / 14.06** (mean **13.72**) | **+99 % (1.99x)** | 5.1 GB (-1.4 GB) |
+| `light` | 7.72 | 14.13 (+83 %) | **15.00 / 16.67** (mean **15.84**) | **+105 % (2.05x)** | 5.0 GB (-1.5 GB) |
+
+(Even kept tiled without `CLIP_K=12`, `GIGDENOISE_SEARCH_INT=1 GIGDENOISE_DEGRAIN=px` reached **10.52 / 9.22, mean 9.87 fps** at `fast`.)
+Both `tests/test_clip_noise.py` and `tests/test_denoise_clip.py` pass on the final commit.
