@@ -49,29 +49,28 @@ with tempfile.TemporaryDirectory() as d:
         bad = np.nonzero(diff)[0]
         print(f"{label}: {N} frames; frames that differ from a whole-clip run: {list(bad) if len(bad) else 'none'}; largest difference {diff.max()} codes")
         assert not len(bad), f"{label}: the chunked output differs from a single run over the whole clip"
+    import importlib.util, os
+    spec = importlib.util.spec_from_file_location("denoise_clip", LAB / "denoise_clip.py")
+    dc = importlib.util.module_from_spec(spec); spec.loader.exec_module(dc)
     cl = lambda a: np.clip(a, 4, 1019)
-    check("v210 input", got, cl(Y), cl(U), cl(V))
-    import os
+    check("v210 input", got, cl(Y), cl(U), cl(V), **dc.PRESETS["strong"])
     r = subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), str(src), "--out", str(d / "planes"), "--codec", "raw"],
                        env={**os.environ, "GIGDENOISE_V210": "0"}, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-4000:]
     got_planes = np.fromfile(d / "planes" / "clip_dn.yuv", "<u2")
-    check("planar input", got_planes, Y, U, V)
-    # A lighter preset (fewer frames of context, lighter motion search) chunks the same way.
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("denoise_clip", LAB / "denoise_clip.py")
-    dc = importlib.util.module_from_spec(spec); spec.loader.exec_module(dc)
+    check("planar input", got_planes, Y, U, V, **dc.PRESETS["strong"])
+    # A lighter preset (fewer frames of context) chunks the same way.
     r = subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), str(src), "--out", str(d / "medium"), "--codec", "raw",
                         "--preset", "medium"], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-4000:]
     check("--preset medium", np.fromfile(d / "medium" / "clip_dn.yuv", "<u2"), cl(Y), cl(U), cl(V), **dc.PRESETS["medium"])
-    # --preset auto with a given noise level above the model's: fast's search and frames, with the
+    # --preset auto with a given noise level above the model's: strong's frames and search, with the
     # averaging's thresholds raised by the level (its measuring is tests/test_clip_noise.py's).
     r = subprocess.run([sys.executable, str(LAB / "denoise_clip.py"), str(src), "--out", str(d / "auto"), "--codec", "raw",
                         "--preset", "auto", "--noise", "1.5"], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-4000:]
     m = 1.5
-    check("--preset auto --noise 1.5", np.fromfile(d / "auto" / "clip_dn.yuv", "<u2"), cl(Y), cl(U), cl(V), **dc.PRESETS["fast"],
+    check("--preset auto --noise 1.5", np.fromfile(d / "auto" / "clip_dn.yuv", "<u2"), cl(Y), cl(U), cl(V), **dc.PRESETS["strong"],
           thsad=300 * m, thsadc=450 * m, tex_lo=0.3 * m * m, tex_hi=1.0 * m * m)
 
     # 2. The GPU's Y'CbCr conversions against the CPU ones (float RGB through gpu_blend), with the
@@ -81,9 +80,9 @@ with tempfile.TemporaryDirectory() as d:
     y, u, v = np.empty((N, H, W), np.uint16), np.empty((N, H, W // 2), np.uint16), np.empty((N, H, W // 2), np.uint16)
     rgb = np.empty((N, H, W, 3), np.float32)
     g.yuv422_to_rgb(Y, U, V, rgb, True)
-    for label, kw in (("as used", {}), ("averaging off", dict(thsad=1e-4, thsadc=1e-4))):
+    for label, kw in (("as used", dc.PRESETS["strong"]), ("averaging off", dict(thsad=1e-4, thsadc=1e-4))):
         g.rgb_to_yuv422(denoisers.gpu_blend(rgb, clog3_io=True, **kw), y, u, v)
-        ref = got_planes if not kw else pack(*denoisers.gpu_blend_yuv(Y, U, V, True, **kw))
+        ref = got_planes if label == "as used" else pack(*denoisers.gpu_blend_yuv(Y, U, V, True, **kw))
         d = np.abs(ref.astype(np.int32) - pack(y, u, v).astype(np.int32))
         print(f"GPU vs CPU Y'CbCr conversions, {label}: largest difference {d.max()} codes, {np.mean(d > 0) * 100:.3f} % of samples differ")
     # On Metal and Intel the colour planes are 16-bit floats by default (GIGDENOISE_HALF, see lib.rs

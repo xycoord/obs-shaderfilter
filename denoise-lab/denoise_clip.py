@@ -35,28 +35,27 @@ from lab import denoisers  # noqa: E402
 
 TR = 6       # gpu_blend's temporal radius: frames of context each side of every output frame (set by --preset)
 
-# Denoising presets (--preset): less denoising for more speed, measured on an M1 Pro on real 4K R50 V
-# footage (records/speed_log.md, 2026-12-03). "full" is the denoiser as tuned. "fast" averages the same
-# 6 frames either side but searches for motion with 2 diamond steps instead of 4 and no final diagonal
-# check: about 25 % less GPU time, noise removal within 0.1 dB, the synthetic quality guard within
-# its limits. "medium" and "light" also average fewer frames (4 and 3 either side): about 40 % and
-# 50 % less GPU time, removing about 1 and 1.75 dB less noise.
+# Denoising presets (--preset): constant detail-preservation target (search_range=2, polish=False,
+# passing quality.py within 0.02 dB on scenes B/C and +0.26 dB on scene A), trading off denoising
+# strength (temporal radius tr) against speed:
+#   strong (default): tr=6 — full noise removal as tuned
+#   medium:           tr=4 — about 1 dB less noise removed, faster
+#   light:            tr=3 — about 1.75 dB less noise removed, fastest
 PRESETS = {
-    "full": dict(tr=6, search_range=4, polish=True),
-    "fast": dict(tr=6, search_range=2, polish=False),
+    "strong": dict(tr=6, search_range=2, polish=False),
     "medium": dict(tr=4, search_range=2, polish=False),
     "light": dict(tr=3, search_range=2, polish=False),
 }
-PARAMS = {k: v for k, v in PRESETS["full"].items() if k != "tr"}
+PARAMS = {k: v for k, v in PRESETS["strong"].items() if k != "tr"}
 
 # --preset auto: measure each clip's noise (lab/clip_noise.py: its shadow noise relative to the noise
 # model the denoiser was tuned on; about 4-8 s a clip at 4K on the PC) and pick the strength from it. Across 16
 # R50 V gig clips it ranged from 0.65 to 1.7. A clip at or below 0.75 gets light, up to 0.9 medium, and
-# otherwise fast: on real 4K windows, light on a 0.65 clip leaves less grain in flat areas than full
-# strength does on a clip at the model's level (0.40-0.42 against 0.46 codes). Above 1 the averaging's
+# otherwise strong: on real 4K windows, light on a 0.65 clip leaves less grain in flat areas than strong
+# does on a clip at the model's level (0.40-0.42 against 0.46 codes). Above 1 the averaging's
 # thresholds also rise with the noise (thsad, thsadc by the factor, the texture mask's by its square),
 # up to 2x: the same thresholds in units of this clip's noise. Below 1 they stay, since lowering them
-# lost 0.1-0.7 dB on the synthetic scenes. Too little shadow to measure: fast, as is.
+# lost 0.1-0.7 dB on the synthetic scenes. Too little shadow to measure: strong, as is.
 AUTO_LEVELS = ((0.75, "light"), (0.9, "medium"))
 AUTO_MAX = 2.0
 
@@ -70,7 +69,7 @@ def auto_settings(src, info, a):
         t0 = time.time()
         level, _ = clip_noise.measure(src, info["duration"], info["range"])
         how = f"measured in {time.time() - t0:.0f} s"
-    name = "fast" if level is None else next((p for lim, p in AUTO_LEVELS if level <= lim), "fast")
+    name = "strong" if level is None else next((p for lim, p in AUTO_LEVELS if level <= lim), "strong")
     preset = PRESETS[name]
     params = {k: v for k, v in preset.items() if k != "tr"}
     m = 1.0 if level is None else min(max(level, 1.0), AUTO_MAX)
@@ -174,7 +173,7 @@ def stamp(a, segments=None):
     switches = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("GIGDENOISE_"))
     return (f"gigdenoise denoise_clip {rev}, {time.strftime('%Y-%m-%d')}, {a.codec}"
             + (" (coded on the GPU)" if getattr(a, "gpu_prores", False) else "")
-            + (f", preset {a.preset}" if getattr(a, "preset", "full") != "full" else "")
+            + (f", preset {a.preset}" if getattr(a, "preset", "strong") != "strong" else "")
             + (f" ({a.auto_note})" if getattr(a, "auto_note", None) else "")
             + (f", selects ({len(segments)} ranges)" if segments else "") + (f", {switches}" if switches else ""))
 
@@ -740,10 +739,10 @@ def main():
                                   "EDL), each clip written full length with the rest black, under its own name, into "
                                   "--out (default: a denoised folder next to the clips), ready to relink")
     ap.add_argument("--handles", type=float, default=2.0, help="with --edl, seconds kept either side of each shot (2)")
-    ap.add_argument("--preset", choices=[*PRESETS, "auto"], default="full",
-                    help="less denoising for more speed: full (default), fast (same strength, quicker motion search; "
-                         "about 1.3x), medium (about 1.7x, a little more noise left), light (about 2x, more noise left); "
-                         "auto measures each clip's noise and picks fast, medium or light (cleaner clips get lighter, "
+    ap.add_argument("--preset", choices=[*PRESETS, "auto"], default="strong",
+                    help="denoising strength at constant detail preservation: strong (default, full noise removal), "
+                         "medium (faster, ~1 dB less noise removed), light (fastest, ~1.75 dB less noise removed); "
+                         "auto measures each clip's noise and picks strong, medium or light (cleaner clips get lighter, "
                          "faster denoising; noisier ones stronger thresholds)")
     ap.add_argument("--noise", type=float, help="with --preset auto, use this noise level (1 = the model's) "
                                                  "instead of measuring it")

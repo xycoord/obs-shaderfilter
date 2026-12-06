@@ -43,33 +43,32 @@ Use, from this folder:
 Pass several clips or a whole folder at once. Without typing: on Windows drag clips or a folder
 onto `denoise_clip.bat`; on a Mac double-click `denoise_clip.command`, drag them into the Terminal
 window it opens and press Return. The shortcuts denoise with `--preset auto` (below), so each
-clip's strength suits its noise; typed commands default to `--preset full`. Results go next to each clip as `<name>_dn.mov` (`<name>_conv.mov` with
+clip's strength suits its noise; typed commands default to `--preset strong`. Results go next to each clip as `<name>_dn.mov` (`<name>_conv.mov` with
 `--no-denoise`); existing results are skipped unless you pass `--overwrite`. Other options:
 `--out FOLDER`, `--codec prores-fast|prores-lt|prores|prores-hq|dnxhr`, and `--start`/`--seconds`
 to try a short stretch first.
 
-For less noisy footage, or when time matters more than the last bit of noise, `--preset` trades
-some denoising for speed (real 4K: on an M1 Pro 20 s of a gig clip 2026-12-05, on the PC a whole 40 s clip 2026-12-04;
-`records/speed_log.md`):
+For less noisy footage, or when time matters more than the last bit of noise, `--preset` chooses the
+denoising strength while holding detail preservation constant (real 4K: Intel Arc 130V 2026-12-06,
+M1 Pro 2026-12-05, PC 2026-12-04; `records/speed_log.md`):
 
-| `--preset` | what changes | 4K on the Intel Arc 130V | 4K on the M1 Pro | 4K on the PC | noise removed |
+| `--preset` | temporal radius | 4K on the Intel Arc 130V | 4K on the M1 Pro | 4K on the PC | noise removed |
 |---|---|---|---|---|---|
-| `full` (default) | nothing | about 10 fps | about 14 fps | about 33 fps | as tuned |
-| `fast` | a quicker motion search, same frames averaged | about 12–13 fps | about 19 fps | about 40 fps | within 0.1 dB of full |
-| `medium` | also 4 frames each side instead of 6 | about 14 fps | about 25 fps, faster than real time | about 49 fps | about 1 dB less |
-| `light` | also 3 frames each side | about 16–18 fps | about 29 fps | about 54 fps | about 1.75 dB less |
+| `strong` (default) | 6 frames each side | about 14–15 fps | about 19 fps | about 40 fps | as tuned |
+| `medium` | 4 frames each side | about 16 fps | about 25 fps, faster than real time | about 49 fps | about 1 dB less |
+| `light` | 3 frames each side | about 17 fps | about 29 fps | about 54 fps | about 1.75 dB less |
 
-The lighter presets leave a little more grain in flat areas; none showed smearing or ghosting on
-moving detail. The preset is recorded in each file's comment tag.
+The lighter presets leave a little more grain in flat areas while preserving detail identically; none
+showed smearing or ghosting on moving detail. The preset is recorded in each file's comment tag.
 
 `--preset auto` measures each clip's noise first (a few seconds a clip at 4K) and picks for it. Gigs
 differ: across 16 R50 V clips from different gigs the shadows' noise ranged from about 0.65x to 1.7x
 what the denoiser was tuned on. A clip at 0.75x or below gets `light`, up to 0.9x `medium`, otherwise
-`fast`, so cleaner footage is denoised faster while ending up no grainier than a typical clip at full
+`strong`, so cleaner footage is denoised faster while ending up no grainier than a typical clip at strong
 strength; on a noisier clip the averaging's thresholds also rise with its noise (up to 2x). The
 measured level and the choice are printed and recorded in the comment tag, e.g. `preset auto (noise
 0.66x, light)`. `--noise 1.3` gives the level instead of measuring it. A clip with too little dark
-background to measure gets `fast`.
+background to measure gets `strong`.
 
 On the PC the ProRes encoder used to cap medium and light at about 42 fps; since it runs on the GPU
 (evening of 2026-12-04) they are about 49 and 54. The measurement for `auto` takes about 8 s for the first clip of a run on the PC and about 4 s for each one after (it
@@ -81,11 +80,10 @@ whole clip, faster than real time (a minute of 23.976 fps footage in about 44 s;
 the time is spent in GPU calls (denoising and ProRes coding), with decoding on the CPU's Intel
 graphics running alongside. On an M1 Pro MacBook (16 GB), 4K is about
 14 frames a second at full strength (2026-12-05). On an Intel Core Ultra 5 226V laptop with Arc 130V
-integrated graphics (16 GB, Linux Vulkan, plugged in and in performance mode), 4K is about 10 fps at
-full, 12–13 at fast, 14 at medium and 16–18 at light with `prores_aw` on the CPU, 1-piece 4K frame
-ring (`k = 12`, ~5.1 GB peak RSS), integer+dp4a search and 16-bit pixel planes (2026-12-06; pass
-`GIGDENOISE_SEARCH_INT=0 GIGDENOISE_DEGRAIN=once GIGDENOISE_CLIP_K=24 GIGDENOISE_MEM_MB=2048` for
-the old tiled 32-bit float path). The camera's samples go to the GPU as they are and
+integrated graphics (16 GB, Linux Vulkan, plugged in and in performance mode), 4K is about 14–15 fps
+at strong, 16 at medium and 17 at light with `prores_aw` on the CPU, 1-piece 4K frame ring (`k = 12`,
+~5.2 GB peak RSS), alternating 2:1 subsampled dp4a search, packed `f16` planes/intermediates and
+baked `di_decode` LUT (2026-12-06). The camera's samples go to the GPU as they are and
 come back as the editing codec's, so the CPU only decodes and encodes. The denoised picture
 matches what `gpu_blend_yuv` gives for the whole clip at once, frame for frame
 (`tests/test_denoise_clip.py`).

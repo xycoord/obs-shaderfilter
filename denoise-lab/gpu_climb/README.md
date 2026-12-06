@@ -336,6 +336,25 @@ change and should be re-checked after merging:
    default alongside Metal's. **PC & Mac check:** verify `is_discrete()` is `True` on PC (keeps
    `k = 24`, GPU ProRes, planar `degrain.wgsl`) and `False` on Mac (keeps `k = 12`, CPU `prores_aw`,
    `degrain_px.wgsl`), and both test suites pass.
-6. **Full round-by-round record** (Rounds 1-21, reaching **10 / 12–14 / 14 / 16–18 fps** out of the
-   box across `full`/`fast`/`medium`/`light` at ~5.1 GB RSS on Intel Arc 130V) is in
+6. **Preset restructure (`denoise_clip.py`, `denoise_clip.command`, `tests/test_denoise_clip.py`,
+   `README.md`):** replaced `full` + `fast` with `strong` (`tr=6, search_range=2, polish=False`,
+   default for typed CLI) alongside `medium` (`tr=4`), `light` (`tr=3`) and `auto` (picks
+   `light`/`medium`/`strong`). Rationale: all tiers share the same detail-preservation target
+   (`quality.py --vs base` within 0.02 dB on scenes B/C and +0.26 dB on scene A) and trade off
+   denoising strength against speed, without mixing a speed name (`fast`) into strength names.
+7. **New Intel-default GPU wins (Rounds 22–24, gated behind `info.vendor == 0x8086`, overridable
+   for PC/Mac testing):**
+   - `GIGDENOISE_SUB_SEARCH=1` (`search.wgsl`): alternating `(bx ^ by ^ pair_d ^ pair_side) & 1`
+     2:1 row-subsampled 16x16 search + complementary 8-row exact final SAD + halved diamond range
+     for chained `d >= 3` (4K search L0 384 -> 166 ms, 2.3x faster; `quality.py` A +0.26 / B -0.008 /
+     C -0.007 dB; +13 % `fast`, +21 % `full` on real 4K; **worth trying on PC and Mac too!**).
+   - `GIGDENOISE_SL_HALF=1` + `GIGDENOISE_BAKE_DI=1` (`lib.rs`, `common.wgsl`, `blur4.wgsl`,
+     `blur_win.wgsl`, `final_yuv.wgsl`): packs strong+light into one `f16` `vec4<u32>` + `f32`
+     light Y for blur, and bakes `di_decode` into `inv_tab` on CPU (`final_yuv` -17.3 %, `degrain`
+     -5.2 %, 0.000 dB diff on `quality.py`, 72.5 dB real 4K PSNR).
+   - `GIGDENOISE_PX_SHARED=1` (`degrain_px_shared.wgsl`): Intel-only `f16` refs-outer 4-block
+     sample-sharing + prefix-sum split (`degrain` 5.11 -> 4.28 s on real 4K, -16.2 %; Metal keeps
+     blocks-outer `degrain_px.wgsl`).
+8. **Full round-by-round record** (Rounds 1-24, reaching **14–15 / 16 / 17 fps** across
+   `strong`/`medium`/`light` at 4K and **0.0060 s/MP / 80 fps** at 1080p on Intel Arc 130V) is in
    `records/speed_log.md` under "GPU speed climb on the Intel Arc 130V laptop, again (2026-12-05)".

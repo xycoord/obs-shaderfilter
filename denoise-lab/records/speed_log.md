@@ -1723,3 +1723,16 @@ passes (`A +0.001/+0.001 dB, B 0/0, C 0/0`), `climb.py` 1080p **0.0091 s/MP** (5
 exactly): `full` **9.75 / 9.39 fps**, `fast` **9.97 / 12.20 fps** (up to **14.03 fps** with low swap),
 `medium` **14.30 / 14.30 fps**, `light` **15.41 / 17.92 fps**, peak RSS **5.06–5.35 GB**; both tests
 pass `OK`.
+
+### Session 3 on the Intel Arc 130V laptop (2026-12-06, Rounds 22-24 & preset restructure)
+
+Quality-neutral algorithmic and data-layout wins (`quality.py --vs base` guard held) + preset restructure:
+
+| Round | Change | Result | Quality | Kept |
+|---|---|---|---|---|
+| 22 | Alternating 2:1 row-subsampled 16x16 search (`(bx ^ by ^ pair_d ^ pair_side) & 1`, complementary 8-row exact final SAD, halved diamond range for chained `d >= 3`, `GIGDENOISE_SUB_SEARCH=1`) | 4K search L0 384 -> **166.5 ms (2.3x)**; interleaved 20 s 4K `fast` 10.96 -> **12.41 fps (+13.2 %)**, `full` 9.41 -> **11.42 fps (+21.4 %)**; 1080p clip test 28.4 -> **33.9 fps** | `quality.py`: **A +0.263/+0.278**, B -0.008/-0.012, C -0.007/-0.008 dB **OK**; even/odd flat-noise ratio 0.991 (4 % lower noise than base); 1-px horiz 44.32 vs 44.15 dB; real 4K PSNR 62.5 dB / SSIM 0.9995 | **kept** (`40a0969`) |
+| 23 | Packed `f16` strong+light (`GIGDENOISE_SL_HALF=1`, 16 B/px `vec4<u32>` + `f32` light Y for blur) + CPU-baked `di_decode` in `inv_tab` (`GIGDENOISE_BAKE_DI=1`) | Real 4K `final_yuv` 1.931 -> 1.764 (`SL_HALF`) -> **1.597 s (-17.3 %)**; `degrain` 5.271 -> **4.999 s (-5.2 %)** | `quality.py`: 0.000 dB change; real 4K PSNR 72.53 dB | **kept** (`9d6aa09`) |
+| 24A | Intel `degrain_px_shared.wgsl` (`f16` packed + refs-outer 4-block sample sharing + prefix-sum `nk_light` split dropping 20 live registers) | 4K synthetic `degrain` 231.5 -> **198.6 ms (-14.2 %)**; real 4K `degrain` 5.108 -> **4.281 s (-16.2 %)**; interleaved 20 s `fast` 13.85 -> **14.26 fps** (peak **14.96 fps**); `climb.py` 1080p **0.0060 s/MP (80.5 fps)**, 4K min **0.0080 s/MP** | `quality.py`: 0.000 dB change | **kept** (`9d6aa09`) |
+| 24B | Half-resolution `energy_sigma` blur (`HALF_ENERGY`) | `blur` 1.132 -> 0.877 s (-0.255 s), but extra 4K `down` dispatch added +0.276 s | `quality.py`: -0.004 dB B, -0.002 dB C | not kept (reverted) |
+
+**Preset restructure (`denoise_clip.py`):** Replaced `full` + `fast` with **`strong`** (`tr=6, search_range=2, polish=False`, `quality.py --vs base`: **A +0.264/+0.235, B -0.021/-0.041, C -0.021/-0.021 dB OK**), **`medium`** (`tr=4`), **`light`** (`tr=3`), and **`auto`** (picks `light`/`medium`/`strong`). Every tier holds the same detail-preservation target and trades off denoising strength against speed. Real 20 s 4K speeds on Intel Arc 130V (`9d6aa09`, 5.1–5.3 GB RSS): **`strong` 13.6–15.0 fps** (~2.5× start `8a80f6e`), **`medium` 15.4–16.4 fps** (~2.3× start), **`light` 16.1–17.0 fps** (~2.2× start). Both tests pass `OK`.
