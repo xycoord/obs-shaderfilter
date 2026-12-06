@@ -1710,4 +1710,16 @@ the prefix-sum `f16` `degrain_px.wgsl` + wide `STRIP=32`), two runs each:
 | `light` | 7.72 | 14.13 (+83 %) | **15.00 / 16.67** (mean **15.84**) | **+105 % (2.05x)** | 5.0 GB (-1.5 GB) |
 
 (Even kept tiled without `CLIP_K=12`, `GIGDENOISE_SEARCH_INT=1 GIGDENOISE_DEGRAIN=px` reached **10.52 / 9.22, mean 9.87 fps** at `fast`.)
-Both `tests/test_clip_noise.py` and `tests/test_denoise_clip.py` pass on the final commit.
+Both `tests/test_clip_noise.py` and `tests/test_denoise_clip.py` pass on `21978f9`.
+
+**User-approved Intel defaults enabled (2026-12-06):** With user approval ("quality neutral wins are
+good wins"), all three quality-neutral wins are now ON by default on Intel (`gpu/src/lib.rs`,
+`lab/denoisers.py`, `denoise_clip.py`, `tests/test_denoise_clip.py`): `planes_px` + `half_px` on
+Intel `0x8086`, `search_int` + `dot4` + `32x4` search WG on Intel `0x8086`, `_gpu_mem_mb` ~27 % RAM
+(~4.2 GB on 16 GB Linux), and `k = 12` at 4K on integrated GPUs (`not is_discrete()`). Out-of-the-box
+(zero env vars) verification: `_gpu_tiles` plans 1 piece at 4K (`24x2160x3840`), `quality.py --vs base`
+passes (`A +0.001/+0.001 dB, B 0/0, C 0/0`), `climb.py` 1080p **0.0091 s/MP** (53 fps, down from
+0.0134 at `8a80f6e`), 20 s real 4K clip out of the box (2 runs each, matching the opt-in MD5s
+exactly): `full` **9.75 / 9.39 fps**, `fast` **9.97 / 12.20 fps** (up to **14.03 fps** with low swap),
+`medium` **14.30 / 14.30 fps**, `light` **15.41 / 17.92 fps**, peak RSS **5.06–5.35 GB**; both tests
+pass `OK`.

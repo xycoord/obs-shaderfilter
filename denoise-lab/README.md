@@ -54,10 +54,10 @@ some denoising for speed (real 4K: on an M1 Pro 20 s of a gig clip 2026-12-05, o
 
 | `--preset` | what changes | 4K on the Intel Arc 130V | 4K on the M1 Pro | 4K on the PC | noise removed |
 |---|---|---|---|---|---|
-| `full` (default) | nothing | about 7 fps (~10 fps opt-in fast stack) | about 14 fps | about 33 fps | as tuned |
-| `fast` | a quicker motion search, same frames averaged | about 9 fps (~13 fps opt-in fast stack) | about 19 fps | about 40 fps | within 0.1 dB of full |
-| `medium` | also 4 frames each side instead of 6 | about 11 fps (~14 fps opt-in fast stack) | about 25 fps, faster than real time | about 49 fps | about 1 dB less |
-| `light` | also 3 frames each side | about 14 fps (~16 fps opt-in fast stack) | about 29 fps | about 54 fps | about 1.75 dB less |
+| `full` (default) | nothing | about 10 fps | about 14 fps | about 33 fps | as tuned |
+| `fast` | a quicker motion search, same frames averaged | about 12–13 fps | about 19 fps | about 40 fps | within 0.1 dB of full |
+| `medium` | also 4 frames each side instead of 6 | about 14 fps | about 25 fps, faster than real time | about 49 fps | about 1 dB less |
+| `light` | also 3 frames each side | about 16–18 fps | about 29 fps | about 54 fps | about 1.75 dB less |
 
 The lighter presets leave a little more grain in flat areas; none showed smearing or ghosting on
 moving detail. The preset is recorded in each file's comment tag.
@@ -81,11 +81,11 @@ whole clip, faster than real time (a minute of 23.976 fps footage in about 44 s;
 the time is spent in GPU calls (denoising and ProRes coding), with decoding on the CPU's Intel
 graphics running alongside. On an M1 Pro MacBook (16 GB), 4K is about
 14 frames a second at full strength (2026-12-05). On an Intel Core Ultra 5 226V laptop with Arc 130V
-integrated graphics (16 GB, Linux Vulkan, plugged in and in performance mode), 4K is about 7 fps at
-full, 9 at fast, 11 at medium and 14 at light with `prores_aw` on the CPU (2026-12-05; passing
-`GIGDENOISE_SEARCH_INT=1 GIGDENOISE_DEGRAIN=px GIGDENOISE_CLIP_K=12 GIGDENOISE_MEM_MB=4096`
-reaches about 10 fps at full, 13 at fast, 14 at medium and 16 at light with 1.4 GB less RAM and
-unchanged quality). The camera's samples go to the GPU as they are and
+integrated graphics (16 GB, Linux Vulkan, plugged in and in performance mode), 4K is about 10 fps at
+full, 12–13 at fast, 14 at medium and 16–18 at light with `prores_aw` on the CPU, 1-piece 4K frame
+ring (`k = 12`, ~5.1 GB peak RSS), integer+dp4a search and 16-bit pixel planes (2026-12-06; pass
+`GIGDENOISE_SEARCH_INT=0 GIGDENOISE_DEGRAIN=once GIGDENOISE_CLIP_K=24 GIGDENOISE_MEM_MB=2048` for
+the old tiled 32-bit float path). The camera's samples go to the GPU as they are and
 come back as the editing codec's, so the CPU only decodes and encodes. The denoised picture
 matches what `gpu_blend_yuv` gives for the whole clip at once, frame for frame
 (`tests/test_denoise_clip.py`).

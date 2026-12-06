@@ -182,10 +182,11 @@ impl Gpu {
             && info.backend == wgpu::Backend::Metal
             && std::env::var_os("GIGDENOISE_IMPORT").is_none_or(|v| v != "0");
         // Averaging: degrain_px.wgsl, with the planes stored a pixel at a time, on Metal (2.5x
-        // faster than degrain.wgsl on an M1 Pro); degrain.wgsl elsewhere (on an RTX 2070 SUPER
-        // degrain_px was 41 ms against 31, and its forward pass 6.6 against 5.1). GIGDENOISE_DEGRAIN=px/once
-        // overrides.
-        let planes_px = std::env::var("GIGDENOISE_DEGRAIN").map(|v| v == "px").unwrap_or(info.backend == wgpu::Backend::Metal);
+        // faster than degrain.wgsl on an M1 Pro) and Intel (Arc 130V: real 4K averaging -31 %,
+        // 0.000 dB on quality.py, 76.4 dB PSNR on real 4K); degrain.wgsl elsewhere (on an RTX 2070
+        // SUPER degrain_px was 41 ms against 31, and its forward pass 6.6 against 5.1).
+        // GIGDENOISE_DEGRAIN=px/once overrides.
+        let planes_px = std::env::var("GIGDENOISE_DEGRAIN").map(|v| v == "px").unwrap_or(info.backend == wgpu::Backend::Metal || info.vendor == 0x8086);
         let half_px = planes_px && std::env::var("GIGDENOISE_HALF").map(|v| v != "0").unwrap_or(true);
         // Blurs: blur_win.wgsl (and blur4.wgsl, see run()) on Metal, where they took blur + hp2 from
         // 62 to 22 ms on an M1 Pro with the same output, on Nvidia (RTX 2070 SUPER: 12.4 -> 7.5 ms at
@@ -228,11 +229,11 @@ impl Gpu {
             let intel = info.vendor == 0x8086;
             // Integer SADs on the packed bytes and reference rows read in pairs of words (see
             // search.wgsl), and with them the one-pass neighbour sums back on: search 50 % faster
-            // on an M1 Pro and 15 % on an RTX 2070 SUPER (47 -> 40 ms at 1080p; whole run 3-9 %,
-            // quality and real-footage gain unchanged). On Intel Arc 130V with dot4 + 32x4 search,
-            // 4K search L0 drops 492 -> 392 ms (-20 %, +0.001/0.000/0.000 dB on quality.py), kept
-            // opt-in until the user approves output-changing tie-breaks. GIGDENOISE_SEARCH_INT=0/1 overrides.
-            let search_int = std::env::var("GIGDENOISE_SEARCH_INT").map(|v| v == "1").unwrap_or(info.backend == wgpu::Backend::Metal || nv);
+            // on an M1 Pro, 15 % on an RTX 2070 SUPER (47 -> 40 ms at 1080p; whole run 3-9 %,
+            // quality and real-footage gain unchanged), and 20 % on Intel Arc 130V with dot4 +
+            // 32x4 search (4K search L0 492 -> 392 ms, +0.001/0.000/0.000 dB on quality.py).
+            // GIGDENOISE_SEARCH_INT=0/1 overrides.
+            let search_int = std::env::var("GIGDENOISE_SEARCH_INT").map(|v| v == "1").unwrap_or(info.backend == wgpu::Backend::Metal || nv || intel);
             // The integer SADs' byte sums with dot4U8Packed (dp4a): full-resolution search 9 % faster
             // on an RTX 2070 SUPER and 13 % faster on Intel Arc 130V, same integer totals. Metal has no
             // such instruction (naga would emulate it). GIGDENOISE_SEARCH_DOT4=0/1 overrides.

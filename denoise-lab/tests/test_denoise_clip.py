@@ -86,11 +86,12 @@ with tempfile.TemporaryDirectory() as d:
         ref = got_planes if not kw else pack(*denoisers.gpu_blend_yuv(Y, U, V, True, **kw))
         d = np.abs(ref.astype(np.int32) - pack(y, u, v).astype(np.int32))
         print(f"GPU vs CPU Y'CbCr conversions, {label}: largest difference {d.max()} codes, {np.mean(d > 0) * 100:.3f} % of samples differ")
-    # On Metal the colour planes are 16-bit floats by default (GIGDENOISE_HALF, see lib.rs half_px):
-    # with no averaging to smooth it, their rounding shows as up to 3 codes in about 0.01 % of
-    # samples of this clip (1 code with GIGDENOISE_HALF=0; on real footage with averaging, at most
+    # On Metal and Intel the colour planes are 16-bit floats by default (GIGDENOISE_HALF, see lib.rs
+    # half_px): with no averaging to smooth it, their rounding shows as up to 3 codes in about 0.01 %
+    # of samples of this clip (1 code with GIGDENOISE_HALF=0; on real footage with averaging, at most
     # 1 code in under 0.5 % of samples).
-    half = "(Metal)" in g.adapter() and os.environ.get("GIGDENOISE_DEGRAIN", "px") == "px" \
+    half_default = "px" if ("(Metal)" in g.adapter() or "Intel" in g.adapter()) else ""
+    half = os.environ.get("GIGDENOISE_DEGRAIN", half_default) == "px" \
         and os.environ.get("GIGDENOISE_HALF", "1") != "0"
     assert d.max() <= (3 if half else 1), "the GPU's Y'CbCr conversions differ from the CPU's"
 

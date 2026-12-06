@@ -327,10 +327,15 @@ change and should be re-checked after merging:
    **Please re-check on the Mac** (`climb.py --vs` and `tests/test_denoise_clip.py`) since Metal
    uses `degrain_px.wgsl` by default — the prefix-sum split should either match or slightly speed up
    Metal too.
-5. **Intel-only Session 2 additions (`info.vendor == 0x8086` in `gpu/src/lib.rs`):** `forward_yuv` and
-   `down` default to `(32, 4)` workgroups (bit-identical, -12.7 % `forward_yuv`, -5 to -12 % `down`);
-   when opt-in `GIGDENOISE_SEARCH_INT=1` is set on Intel, `dot4` (`dot4U8Packed`) and `(32, 4)`
-   search workgroups turn on automatically (4K search L0 492 -> 392 ms, -20 %).
-6. **Full round-by-round record** (Rounds 1-21, including the opt-in quality-neutral 1-piece stack
-   reaching 10.1 / 13.3 / 13.7 / 15.8 fps across `full`/`fast`/`medium`/`light` at 5.1 GB RSS) is in
+5. **Intel-only Session 2 defaults (`info.vendor == 0x8086` in `gpu/src/lib.rs`, `"Intel" in adapter`
+   in `lab/denoisers.py`, `not is_discrete()` in `denoise_clip.py`):** `forward_yuv` and `down` use
+   `(32, 4)` workgroups; `search_int` + `dot4` + `(32, 4)` search WG and `planes_px` (`degrain_px.wgsl`
+   with `half_px`) are now ON by default on Intel; `_gpu_mem_mb` budgets ~27 % RAM on integrated
+   Intel Linux and `denoise_clip.py` uses `k = 12` at 4K for `not is_discrete()` (matches existing
+   Mac `k = 12` and PC `k = 24`). `tests/test_denoise_clip.py` updated to recognize Intel's `half`
+   default alongside Metal's. **PC & Mac check:** verify `is_discrete()` is `True` on PC (keeps
+   `k = 24`, GPU ProRes, planar `degrain.wgsl`) and `False` on Mac (keeps `k = 12`, CPU `prores_aw`,
+   `degrain_px.wgsl`), and both test suites pass.
+6. **Full round-by-round record** (Rounds 1-21, reaching **10 / 12–14 / 14 / 16–18 fps** out of the
+   box across `full`/`fast`/`medium`/`light` at ~5.1 GB RSS on Intel Arc 130V) is in
    `records/speed_log.md` under "GPU speed climb on the Intel Arc 130V laptop, again (2026-12-05)".

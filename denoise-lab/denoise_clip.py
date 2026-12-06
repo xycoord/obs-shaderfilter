@@ -430,7 +430,8 @@ def denoise(src, dst, info, a, segments=None):
     # Arc), where memory is shared and the GPU is the limit, so CPU prores_aw runs in parallel on
     # idle cores: M1 Pro 4K light 11.2 -> 27.1 fps (2026-12-05); Intel Arc 130V 4K fast 6.4 -> 8.75
     # fps (+36%), light 8.8 -> 13.0 fps (+48%), identical video stream (2026-12-05).
-    gpu_pr_default = "1" if getattr(g, "is_discrete", lambda: sys.platform != "darwin")() else "0"
+    is_disc = getattr(g, "is_discrete", lambda: sys.platform != "darwin")()
+    gpu_pr_default = "1" if is_disc else "0"
     gpu_pr = (a.codec == "prores-fast" and v210 and hasattr(g, "prores_encode")
               and os.environ.get("GIGDENOISE_GPU_PRORES", gpu_pr_default) != "0")
     # (GIGDENOISE_DEC_THREADS / GIGDENOISE_ENC_THREADS cap ffmpeg's threads, for measuring)
@@ -460,10 +461,11 @@ def denoise(src, dst, info, a, segments=None):
                            stdin=subprocess.PIPE, bufsize=fsize, creationflags=FF_PRIO)
     mkv = MkvProRes(enc.stdin, w, h, info["fps"]) if gpu_pr else None
 
-    # New frames read per GPU call. On a Mac the CPU and GPU share memory, and at 4K 24 frames a call
-    # peaked at 8.9 GB and pushed a 16 GB M1 Pro into swap; 12 peaks at 5.6 GB with no swapping and
-    # ran at 6.7-6.8 fps against 6.1-6.9 (the GPU work per frame is within 10 % either way).
-    k = 48 if w * h <= 2_100_000 else 12 if sys.platform == "darwin" else 24
+    # New frames read per GPU call. On integrated GPUs (Apple Silicon, Intel Arc) the CPU and GPU
+    # share memory: at 4K 24 frames a call peaked at 8.9 GB on a 16 GB M1 Pro (6.7 GB on a 16 GB
+    # Intel Arc laptop, splitting into 4 tiles with no frame ring); 12 peaks at 5.1-5.6 GB and fits
+    # 4K in one piece with the frame ring (Intel Arc 4K fast 8.9 -> 13.3 fps with px+dp4a).
+    k = 48 if w * h <= 2_100_000 else 12 if not is_disc else 24
     k = int(os.environ.get("GIGDENOISE_CLIP_K", k))  # for measuring
     L = k + 2 * TR
 

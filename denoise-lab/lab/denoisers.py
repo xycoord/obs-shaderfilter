@@ -429,6 +429,11 @@ def _gpu_mem_mb(adapter, discrete_bytes=0, free_bytes=0):
         if free_bytes:
             mb = min(mb, max(512, int(free_bytes / 2 ** 20) - 512))
         return mb
+    # Integrated Intel on Linux (shared memory): ~27 % of RAM (~4 GB on a 16 GB laptop) fits a
+    # 24-frame 4K call (k=12) in one piece with the frame ring and cuts host RSS by 1.4 GB.
+    if "Intel" in adapter and hasattr(os, "sysconf"):
+        ram_mb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 2 ** 20
+        return int(min(max(ram_mb * 27 // 100, 2048), 8192))
     return 2048
 
 
@@ -469,14 +474,15 @@ def _gpu_tiles(t_len, h, w, tr, margin, mem_mb, keep, align=1):
         free = getattr(gigdenoise_gpu, "available_memory", lambda: 0)()
         mem_mb = _gpu_mem_mb(gigdenoise_gpu.adapter(), gigdenoise_gpu.discrete_memory(), free)
     k0, k1 = keep if keep is not None else (0, t_len)
-    # The colour planes are 8 bytes per pixel with degrain_px.wgsl (Metal's default; GIGDENOISE_DEGRAIN
-    # overrides it), as 16-bit floats (16 bytes with GIGDENOISE_HALF=0), else 12.
+    # The colour planes are 8 bytes per pixel with degrain_px.wgsl (Metal and Intel default;
+    # GIGDENOISE_DEGRAIN overrides it), as 16-bit floats (16 bytes with GIGDENOISE_HALF=0), else 12.
     import os
-    px = os.environ.get("GIGDENOISE_DEGRAIN", "px" if "(Metal)" in gigdenoise_gpu.adapter() else "") == "px"
+    adapter = gigdenoise_gpu.adapter()
+    px = os.environ.get("GIGDENOISE_DEGRAIN", "px" if ("(Metal)" in adapter or "Intel" in adapter) else "") == "px"
     half = px and os.environ.get("GIGDENOISE_HALF", "1") != "0"   # 16-bit pixel-at-a-time planes (default)
     tiles_y, tiles_x, span = _gpu_plan(t_len, h, w, tr, margin, mem_mb, gigdenoise_gpu.max_binding() / 2 ** 20, (k0, k1),
                                        plane_bytes=(8 if half else 16) if px else 12, px=px,
-                                       batch2_px=4_000_000 if "(Metal)" in gigdenoise_gpu.adapter() else 0)
+                                       batch2_px=4_000_000 if "(Metal)" in adapter else 0)
     th_, tw_ = -(-h // tiles_y), -(-w // tiles_x)
     tw_ = -(-tw_ // align) * align
     margin = -(-margin // align) * align
