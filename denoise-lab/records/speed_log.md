@@ -1618,3 +1618,65 @@ So on the PC the output is bit for bit unchanged and the speed is the same. All 
 than on 4 Dec (light 42 against 55) because Reaper was in use, holding about 4 cores; both builds
 were equally affected. `test_denoise_clip` passes, including GPU ProRes packets and timing against
 `prores_aw` with the added `-time_base:v`.
+
+## GPU speed climb on the Intel Arc 130V laptop, again (2026-12-05)
+
+Branch `gemini/speed-arc` (from `claude/gpu-speed-lnl` at `8a80f6e`), 12-round budget reached with
+all section 4 candidates measured.
+
+- **Machine:** Dell XPS 13 9350, Ubuntu 26.04.1 LTS (kernel `7.0.0-44-generic`), Intel Core Ultra 5
+  226V (8 cores, 1 thread/core), 15 GiB shared RAM (31 GiB swap), Intel Arc Graphics 130V / 140V
+  (`0x8086:0x64a0`, integrated GPU), Mesa `26.0.8-1ubuntu0.3` Vulkan 1.4.335. wgpu picks
+  `Intel(R) Graphics (LNL) (Vulkan)` (`max_binding = 2048 MB`, `discrete_memory = 0`). ffmpeg
+  `8.0.1-3ubuntu2` (`--enable-libvpl`, `--enable-libx265`, hwaccels include `vaapi`/`qsv`, ProRes
+  encoders `prores`/`prores_aw`/`prores_ks`). Plugged in (`AC=1`), `powerprofilesctl` set to
+  `performance`, `systemd-inhibit --what=idle:sleep`.
+- **Measure and noise:** `denoise_clip.py` whole-clip fps on a 20.16 s (481-frame) stream-copied
+  cut of a real Canon R50 V 4K 10-bit 4:2:2 HEVC C-Log3 gig clip (`V_0006C028H260820_21380602_CANON.MP4`),
+  default codec `prores-fast`, climb preset `--preset fast`. (The full 50 s / 1195-frame clip
+  measured 5.40-5.50 fps at `fast` on `8a80f6e`, matching the 20 s cut's 5.12-5.61 fps while
+  cutting per-run time 2.5x; startup is ~1.5 s, under 3 % of a run.) Every round interleaved old and
+  new on the same clip, checked video stream MD5 (`ffmpeg -i out.mov -map 0:v -c copy -f md5 -`),
+  and tracked peak process-tree RSS and `/proc/vmstat` swap deltas. At default `k = 24`, desktop
+  apps plus the tool's 5.3-6.7 GB RSS caused ~30-500 MB swap traffic and thermal/SoC power-budget
+  drift of up to ~8 % across runs, so every change was judged strictly against its own interleaved
+  `old` runs. Fresh `quality.py --save base` (A 44.342 / 43.084, B 43.408 / 42.157, C 42.431 /
+  41.513 dB) and `climb.py --save base` (1080p 0.0134 s/MP, 4K 0.0143 s/MP — already 2.4-2.8x faster
+  than the original Intel climb's 0.032 / 0.040 s/MP from Cam's PC/Mac work).
+- **Where the time went at the start (`8a80f6e`, `fast`, 10 s `GIGDENOISE_PROFILE=1`):** main thread
+  98.5 % in GPU calls (92.1 / 83.5 s of 93.9 / 85.7 s; decode wait 1.1 s, writer wait 0.0 s). Each
+  36-frame 4K call (`k = 24`, 2048 MB budget) split into **4 column tiles** (`w1056` / `w1152`, 41
+  tile calls per 240 frames, +15 % overlap pixels and frame ring off): `search` 29.8 % (12.34 s),
+  `degrain` 26.9 % (11.15 s), `blur` 18.5 % (7.64 s, old `blur.wgsl`), `final_yuv` 5.7 %,
+  `forward_yuv` 5.1 %, GPU ProRes 4.1 % (plus tile read-back/re-upload overhead), `host_read` 3.3 %,
+  `host_upload` 2.7 %, `pack` + `down` 3.9 %.
+
+| Round | Change | 4K `fast` interleaved `old -> new` (fps) | Stage / secondary metric | Output | Result |
+|---|---|---|---|---|---|
+| 1 | `blur_win` / `blur4` on by default on Intel (`0x8086`) | 5.90/6.03 -> **6.45/6.66** (+9.9 %) | 4K blur 273.8 -> 100.3 (`blur_win`) -> **62.5 ms** (`blur4`, 4.4x) | bit-identical | **kept** (`5deac88`) |
+| 2 | Drop search tried-vector list (`NSEEN=0`) on Intel (`0x8086`) | 6.06/6.43 -> **6.95/6.93** (+11.1 %) | 4K search L0 659.3 -> **495.2 ms** (-25 %); `climb.py` 1080p 0.0104, 4K 0.0108 s/MP | bit-identical | **kept** (`dd21a8f`) |
+| 3 | CPU `prores_aw` default on integrated GPUs (`is_discrete()`) | 6.39/6.50 -> **8.75/8.75** (+35.8 %) | `light` 8.82 -> **13.02 fps** (+47.6 %); writer wait stays 0.0 s | bit-identical | **kept** (`6a14737`) |
+| 4 | `GIGDENOISE_SEARCH_INT=1` & `GIGDENOISE_SEARCH_DOT4=1` | 8.80/8.08 -> 8.48/8.51 (`INT`), 8.67/8.27 (`INT+DOT4`) | Isolated 4K full search 492.9 -> 473.2 -> 422.7 ms (-14 %); `quality.py` +0.001 dB OK | MD5 differs | not kept (flat on `fast`; switches exist) |
+| 5 | `degrain` `STRIP` sweep (0..64) & `degrain_px` (f32 / f16) | 9.65/9.24 -> 9.00/8.83 (`STRIP=64`, -5.6 %); **9.89/9.88** (`px f16`, +4.7 %) | 4K `degrain`: 307 -> 293 (`STRIP=64`), 290 (`px f32`), **228 ms** (`px f16`, -26 %); `quality.py` 0.000 dB | `STRIP` identical; `px f16` differs | `STRIP` rejected on 1056-px tiles; `px f16` opt-in for user decision |
+| 6 | Search WG shape (`8x8`..`32x8`), `SEARCH_TILE=1`, `DIAG16=false`, `VEC_REF=true` | 9.01/8.33 -> 7.78/8.07 (`16x8`, -8.5 %) | Scene C: `16x8`/`8x16` 98.6 vs `8x8` 102.9 ms; `SEARCH_TILE=1` +31 % slower; `DIAG16=false` +8 % slower; `VEC_REF` flat | bit-identical | not kept (`8x8` stays) |
+| 7 | `BATCH_FRAMES` (1/2/4/8), `ITAB2=1`, `COPY_THREADS` (1/2/4/8) | 9.43/8.72 (`batch=1`) -> 8.55/8.87 (`batch=2`) | 10 s screen: `ITAB2=1` 7.70 and `COPY_THREADS` 1/2/8 7.69-7.80 vs base 7.51-7.94 (within noise); `climb.py` 1080p 0.0103 vs 0.0106 | bit-identical | not kept |
+| 8 | Linux HW decode (`qsv` / `vaapi`) | 8.88/8.33 -> 7.49/7.67 (`vaapi`, -12 %) | QSV failed (no MFX runtime, -9); VAAPI 481/481 frames bit-identical (`framemd5`), 4.4x less CPU & -700 MB RSS, decode-only 18.2 vs 11.0 s SW; `light` 11.75 -> 13.30 | bit-identical | not kept (reverted: shared SoC power/mem slowed `fast` GPU calls 52-56 -> 59-61 s) |
+| 9 | Custom Intel `degrain.wgsl` (split light/strong loops: 40 -> 20 live floats; block-outer; WG dedup) | 8.82/8.49 -> 8.85/8.53 (+0.4 %, flat) | Synthetic `degrain`: scene C 67.0 -> **53.0 ms** (-21 %), scene A 73.5 -> **62.0 ms** (-16 %), 4K 300.9 -> **248.3 ms** (-17.5 %) | bit-identical (`0.00e+00`) | not kept (didn't carry into real clip wall time under CPU+GPU SoC power sharing) |
+| 10 | Mac memory / 1-piece frame ring (`k=12, mem=4096`) + wide `STRIP=32` | 9.26/9.38/8.87/7.88 (8.85) -> 8.74/8.36 (planar `STRIP=0`); **9.52/11.14/9.35/11.23 (10.31, +16.5 %)** (`STRIP=32`); 10.63 (`STRIP=48`); 10.45/9.95/10.27 (`px f16`); 8.21 (`k=12, 2 GB`) | Host RSS **6.7 -> 5.3 GB (-1.4 GB)**; 10 s GPU profile 31.6 -> **25.8 s** (forward -46 %, upload -45 %, blur -58 %, degrain -34 %); `quality.py` 0.000 dB | untiled f32 (removes 4-tile seams) | wide-only `STRIP=32` (`P.w >= 2560`) **kept** (`5369bc6`); `k=12, mem=4096` opt-in for user decision |
+| 11 | Vulkan zero-copy (`GIGDENOISE_IMPORT=1`, plus `v210` in-place import in `5369bc6`) | tiled 8.53/7.98 -> 5.85/7.69 (-18 %); ring 11.23/9.83 -> 9.41/8.65 (-14 %, extra 10.64/9.81) | **6/6** 20 s 4K runs (2,886 frames) stable, 0 failures; `climb.py` 1080p 0.0107 -> 0.0101, 4K 0.0119 -> 0.0219 s/MP | bit-identical | not kept as default (slower at 4K: userptr pin/unpin + uncached reads) |
+| 12 | Custom `search.wgsl` skip duplicate predictors (`c == best`, `(0,0)`, `c2 == c1`) with `NSEEN=0` | tiled 8.96/8.18 -> 8.65/8.44 (flat); ring 10.72 -> 9.90 (-8 %) | Subgroup divergence on handheld motion outweighs skipped `sad()` calls | bit-identical | not kept |
+
+Before and after on `annlui_C028_20s.mp4` (481 frames, 4K 10-bit 4:2:2 HEVC C-Log3, `prores-fast`),
+starting commit `8a80f6e` vs final commit `5369bc6`, two interleaved runs each:
+
+| preset | start `8a80f6e` (fps) | final `5369bc6` (fps) | gain | peak RSS (start -> final) | video stream |
+|---|---|---|---|---|---|
+| `full` | 4.75 / 4.72 (mean 4.74) | **7.05 / 7.08** (mean 7.07) | **+49 %** (1.49x) | 5.4 -> 6.6 GB | identical (`18b0927a...`) |
+| `fast` | 5.61 / 5.90 (mean 5.76) | **8.59 / 9.20** (mean 8.90) | **+55 %** (1.55x) | 5.4 -> 6.7 GB | identical (`7073e240...`) |
+| `medium` | 7.03 / 6.74 (mean 6.89) | **10.96 / 11.02** (mean 10.99) | **+60 %** (1.60x) | 5.3 -> 6.5 GB | identical (`1f2949f5...`) |
+| `light` | 7.81 / 7.63 (mean 7.72) | **14.16 / 14.09** (mean 14.13) | **+83 %** (1.83x) | 5.3 -> 6.5 GB | identical (`e43313df...`) |
+
+With opt-in `GIGDENOISE_CLIP_K=12 GIGDENOISE_MEM_MB=4096` (1-piece untiled f32 + frame ring + automatic
+wide `STRIP=32`), `fast` reaches **9.35-11.23 fps (mean 10.31 fps, +79 % over interleaved start)**
+while cutting peak RSS from 6.7 to 5.3 GB and eliminating 4-tile seams (`quality.py` 0.000 dB).
+Both `tests/test_clip_noise.py` and `tests/test_denoise_clip.py` pass on `5369bc6`.

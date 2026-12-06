@@ -295,3 +295,30 @@ session). Changes since the Mac last merged, all on this branch:
   Then the search runs only for the kept frames (the context frames are only references): about
   98 ms per 4K output frame on the GPU, against 114-127, and 7.5-9.3 fps in the tool on real 4K,
   identical output. What's still repeated between calls is about a tenth of a call.
+
+## From the Intel Arc 130V Linux session (2026-12-05, branch `gemini/speed-arc`): note for Cam
+
+The Intel-only shader defaults (`blur_win`/`blur4`, `NSEEN=0`, wide-only `STRIP=32` for `P.w >= 2560`)
+are gated behind `info.vendor == 0x8086` and don't touch the PC or the Mac. Four shared pieces did
+change and should be re-checked after merging:
+
+1. **GPU ProRes default now checks `gigdenoise_gpu.is_discrete()` instead of `sys.platform == "darwin"`**
+   (`gpu/src/lib.rs`, `denoise_clip.py`). `ADAPTER` is cached in its own thread-local `OnceCell` so
+   `is_discrete()` requests the adapter (~30 ms) without compiling shaders early (preserving the
+   overlap of device/shader creation with ffmpeg decoder start-up). On the RTX 2070 SUPER PC
+   `is_discrete()` returns `True` (GPU ProRes stays on); on the M1 Pro and Intel Arc it returns
+   `False` (`prores_aw` on the CPU by default, +36-48 % on Intel Arc, identical output). **Please
+   re-check on the PC** that `gigdenoise_gpu.is_discrete()` returns `True`, GPU ProRes stays on by
+   default, and whole-clip start-up / speed are unchanged; **on the Mac** check `is_discrete()`
+   returns `False` and `tests/test_denoise_clip.py` still passes.
+2. **`STRIP_MIN_W` constant in `gpu/src/wgsl/degrain.wgsl`:** `if (STRIP > 0u && P.w >= STRIP_MIN_W)`.
+   On Nvidia `STRIP_MIN_W` is `0u` (identical behaviour to before); Metal uses `degrain_px.wgsl`.
+   **Re-check** one `climb.py --vs` and `tests/test_denoise_clip.py` on the PC to confirm zero diff
+   and unchanged speed.
+3. **Vulkan `v210` in-place import under opt-in `GIGDENOISE_IMPORT=1`** (`gpu/src/lib.rs`): off by
+   default on Vulkan, unchanged on Metal. On Intel Arc Linux it was 6/6 stable (0 crashes) but
+   14-18 % slower at 4K than copying, so it remains opt-in.
+4. **Full round-by-round record** (including rejected experiments: `SEARCH_INT`/`DOT4`, `STRIP` on
+   narrow tiles, `16x8` search WG, `BATCH_FRAMES=2`, `ITAB2`, `COPY_THREADS`, Linux VAAPI decode,
+   split-loop `degrain`, duplicate-predictor skip in `search`, and Vulkan zero-copy) is in
+   `records/speed_log.md` under "GPU speed climb on the Intel Arc 130V laptop, again (2026-12-05)".
