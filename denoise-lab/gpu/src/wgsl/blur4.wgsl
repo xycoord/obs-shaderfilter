@@ -25,7 +25,7 @@ fn refl(i: i32, n: i32) -> i32 {
 }
 
 fn put(o: u32, lo: u32, a: vec4<f32>) {
-    if (P.pad4 == 1u) {
+    if ((P.pad4 & 1u) != 0u) {
         let d = light[lo] - a;
         dst[o] = d * d;
     } else {
@@ -42,7 +42,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // pad1 = plane stride (1 or 3), pad2 = plane index; plane: its first vec4.
     let plane = (tl * P.pad1 + P.pad2) * w4 * P.h;
     let r = i32(P.radius);
-    let lshift = tl * 2u * w4 * P.h;  // light plane 0 of frame t, relative to dst
+    let lshift = select(tl * 2u * w4 * P.h, 0u, (P.pad4 & 2u) != 0u);  // light plane 0 of frame t, relative to dst
     if (P.axis == 0u) {
         if (id.y >= P.h) { return; }
         let row = plane + id.y * w4;

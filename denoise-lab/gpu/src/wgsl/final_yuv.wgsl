@@ -39,7 +39,8 @@ fn rgb_at(tl: u32, y: u32, x: u32) -> vec3<f32> {
     var res = vec3(inv_at(0u, imat[0] * z0 + imat[1] * z1 + imat[2] * z2),
                    inv_at(1u, imat[3] * z0 + imat[4] * z1 + imat[5] * z2),
                    inv_at(2u, imat[6] * z0 + imat[7] * z1 + imat[8] * z2));
-    if ((P.pad2 & 1u) != 0u) { res = dwgdi_to_clog3cg(res); }   // back to camera C-Log3 / Cinema Gamut
+    if ((P.pad2 & 16u) != 0u) { res = dwglin_to_clog3cg(res); } // inv_tab already has di_decode baked in
+    else if ((P.pad2 & 1u) != 0u) { res = dwgdi_to_clog3cg(res); }   // back to camera C-Log3 / Cinema Gamut
     return res;
 }
 

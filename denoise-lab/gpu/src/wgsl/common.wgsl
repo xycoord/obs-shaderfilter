@@ -79,10 +79,12 @@ fn clog3cg_to_dwgdi(c: vec3<f32>) -> vec3<f32> {
                  dot(vec3(0.0675813186, -0.0767385525, 1.0091572339), l));
     return vec3(di_encode(m.x), di_encode(m.y), di_encode(m.z));
 }
-fn dwgdi_to_clog3cg(d: vec3<f32>) -> vec3<f32> {
-    let l = vec3(di_decode(d.x), di_decode(d.y), di_decode(d.z));
+fn dwglin_to_clog3cg(l: vec3<f32>) -> vec3<f32> {
     let m = vec3(dot(vec3(0.9863785908, 0.0133604083, 0.0002610009), l),
                  dot(vec3(0.0090369483, 1.0120232721, -0.0210602204), l),
                  dot(vec3(-0.0653686871, 0.0760617715, 0.9893069156), l));
     return vec3(clog3_encode(m.x), clog3_encode(m.y), clog3_encode(m.z));
+}
+fn dwgdi_to_clog3cg(d: vec3<f32>) -> vec3<f32> {
+    return dwglin_to_clog3cg(vec3(di_decode(d.x), di_decode(d.y), di_decode(d.z)));
 }

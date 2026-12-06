@@ -88,6 +88,13 @@ pub struct Gpu {
     /// final_yuv.wgsl reads the inverse table as pairs of neighbouring entries, one 8-byte read a
     /// look-up (Metal; GIGDENOISE_ITAB2=0/1 overrides). See run().
     itab2: bool,
+    /// Pack strong + light (6 channels) into one vec4<u32> of f16s per pixel (16 B/px) + light Y in
+    /// f32 (4 B/px) for blur4: cuts degrain writes from 6 scattered planes to 2, and final_yuv reads
+    /// from 6 scattered planes to 1 coalesced 16-byte load. Intel default; GIGDENOISE_SL_HALF=0/1.
+    sl_half: bool,
+    /// Pre-apply di_decode() to final_yuv's inverse table on the CPU when clog3_io, removing 3 exp2
+    /// calls per pixel in final_yuv.wgsl. Intel default; GIGDENOISE_BAKE_DI=0/1.
+    bake_di: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pub adapter_name: String,
@@ -201,6 +208,10 @@ impl Gpu {
         // real 4K call's output step from 64 to 55 ms, same values read (2026-12-05). Metal only
         // (untried elsewhere); GIGDENOISE_ITAB2=0/1 overrides.
         let itab2 = std::env::var("GIGDENOISE_ITAB2").map(|v| v == "1").unwrap_or(info.backend == wgpu::Backend::Metal);
+        let sl_half = planes_px && half_px && blur_win
+            && std::env::var("GIGDENOISE_SL_HALF").map(|v| v == "1").unwrap_or(info.vendor == 0x8086);
+        let bake_di = std::env::var("GIGDENOISE_BAKE_DI").map(|v| v == "1").unwrap_or(info.vendor == 0x8086);
+        let degrain_px_shared = planes_px && std::env::var("GIGDENOISE_PX_SHARED").map(|v| v == "1").unwrap_or(info.vendor == 0x8086);
         let mut pipes = std::collections::HashMap::new();
         let mut wg = std::collections::HashMap::new();
         for (name, src) in [
@@ -208,7 +219,7 @@ impl Gpu {
             ("down", include_str!("wgsl/down.wgsl")),
             ("search", include_str!("wgsl/search.wgsl")),
             ("pack", include_str!("wgsl/pack.wgsl")),
-            ("degrain", if planes_px { include_str!("wgsl/degrain_px.wgsl") } else { include_str!("wgsl/degrain.wgsl") }),
+            ("degrain", if degrain_px_shared { include_str!("wgsl/degrain_px_shared.wgsl") } else if planes_px { include_str!("wgsl/degrain_px.wgsl") } else { include_str!("wgsl/degrain.wgsl") }),
             ("blur", if blur_win { include_str!("wgsl/blur_win.wgsl") } else { include_str!("wgsl/blur.wgsl") }),
             ("hp2", include_str!("wgsl/hp2.wgsl")),
             ("final", include_str!("wgsl/final.wgsl")),
@@ -280,45 +291,67 @@ impl Gpu {
             // On Intel Arc, strips hurt on narrow tiles (1056 px: -5.6 %) but gain +21 % on untiled
             // 4K (3840 px: 8.55 -> 10.3-11.2 fps, identical output), so gate the default to >= 2560 px.
             let strip_min_w: u32 = if strip_env.is_none() && intel { 2560 } else { 0 };
+            let mut wgsl_src = format!("{COMMON}\n{src}")
+                .replace("@workgroup_size(8, 8, 1)", &format!("@workgroup_size({}, {}, 1)", shape.0, shape.1))
+                .replace("const WX: u32 = 8u;", &format!("const WX: u32 = {}u;", shape.0))
+                .replace("const WY: u32 = 8u;", &format!("const WY: u32 = {}u;", shape.1))
+                .replace("const CUR_TILE: bool = false;", &format!("const CUR_TILE: bool = {cur_tile};"))
+                .replace("const PLANES_PX: bool = false;", &format!("const PLANES_PX: bool = {planes_px};"))
+                .replace("const HALF_PX: bool = false;", &format!("const HALF_PX: bool = {half_px};"))
+                .replace("@group(0) @binding(1) var<storage, read> planes: array<vec4<f32>>;\nfn px_at(i: u32) -> vec4<f32> { return planes[i]; }",
+                         if half_px { "@group(0) @binding(1) var<storage, read> planes: array<vec2<u32>>;\nfn px_at(i: u32) -> vec4<f32> { let q = planes[i]; return vec4(unpack2x16float(q.x), unpack2x16float(q.y)); }" }
+                         else { "@group(0) @binding(1) var<storage, read> planes: array<vec4<f32>>;\nfn px_at(i: u32) -> vec4<f32> { return planes[i]; }" })
+                .replace("const BN: u32 = 1u;", &format!("const BN: u32 = {blur_n}u;"))
+                .replace("@group(0) @binding(5) var<storage, read> itab: array<f32>;    // [3][inv_n]\n// Entries j and j + 1 of the inverse table. On Metal lib.rs binds the table as pairs instead\n// (array<vec2<f32>>, entry j's pair at j), so each look-up is one 8-byte read rather than two.\nfn inv_pair(j: u32) -> vec2<f32> { return vec2(itab[j], itab[j + 1u]); }",
+                         if itab2 { "@group(0) @binding(5) var<storage, read> itab: array<vec2<f32>>;   // [3][inv_n] pairs (entry j, entry j + 1)\nfn inv_pair(j: u32) -> vec2<f32> { return itab[j]; }" }
+                         else { "@group(0) @binding(5) var<storage, read> itab: array<f32>;    // [3][inv_n]\nfn inv_pair(j: u32) -> vec2<f32> { return vec2(itab[j], itab[j + 1u]); }" })
+                // Without the patch, declare no workgroup memory: Metal reserves it even when unused.
+                .replace("var<workgroup> tile: array<u32, TW * TH>;", if cur_tile { "var<workgroup> tile: array<u32, TW * TH>;" } else { "var<workgroup> tile: array<u32, 1>;" })
+                // On Metal the search skips its tried-vector list (a dynamically indexed private
+                // array, slow there) and, with float SADs, the one-pass neighbour sums: search
+                // 27 % faster on an M1 Pro, identical output (re-scoring a vector can't change
+                // the best). On Nvidia too since the one-pass neighbour and diagonal sums, which
+                // score every candidate anyway (council, 2026-12-02): a real 4K chunk's
+                // full-resolution search 363 -> 277 ms, coarser levels 73 -> 30, same output.
+                // GIGDENOISE_SEEN=0/1 overrides.
+                .replace("const NSEEN: u32 = 16u;", if no_seen { "const NSEEN: u32 = 0u;" } else { "const NSEEN: u32 = 16u;" })
+                .replace("var<private> seen: array<vec2<i32>, 16>;", if no_seen { "var<private> seen: array<vec2<i32>, 1>;" } else { "var<private> seen: array<vec2<i32>, 16>;" })
+                .replace("const NBR8: bool = true;", if metal && !search_int { "const NBR8: bool = false;" } else { "const NBR8: bool = true;" })
+                // The 16x16 polish's one-pass diagonals were 4 % slower on an M1 Pro (see search.wgsl)
+                .replace("const DIAG16: bool = true;", if info.backend == wgpu::Backend::Metal { "const DIAG16: bool = false;" } else { "const DIAG16: bool = true;" })
+                .replace("const SAD_INT: bool = false;", &format!("const SAD_INT: bool = {search_int};"))
+                .replace("const SUB_SEARCH: bool = false;", &format!("const SUB_SEARCH: bool = {sub_search};"))
+                .replace("const VEC_REF: bool = false;", &format!("const VEC_REF: bool = {search_int};"))
+                .replace("const STRIP: u32 = 0u;", &format!("const STRIP: u32 = {strip}u;"))
+                .replace("const STRIP_MIN_W: u32 = 0u;", &format!("const STRIP_MIN_W: u32 = {strip_min_w}u;"))
+                .replace("fn lanes(d: u32) -> u32 { return (d & 0x00FF00FFu) + ((d >> 8u) & 0x00FF00FFu); }",
+                    if dot4 { "fn lanes(d: u32) -> u32 { return dot4U8Packed(d, 0x01010101u); }" } else { "fn lanes(d: u32) -> u32 { return (d & 0x00FF00FFu) + ((d >> 8u) & 0x00FF00FFu); }" })
+                .replace("fn lane_sum(acc: u32) -> u32 { return (acc & 0xFFFFu) + (acc >> 16u); }",
+                    if dot4 { "fn lane_sum(acc: u32) -> u32 { return acc; }" } else { "fn lane_sum(acc: u32) -> u32 { return (acc & 0xFFFFu) + (acc >> 16u); }" });
+            if sl_half {
+                if name == "degrain" {
+                    wgsl_src = wgsl_src
+                        .replace("@group(0) @binding(6) var<storage, read_write> strong: array<f32>; // [T][3][H][W]",
+                                 "@group(0) @binding(6) var<storage, read_write> strong: array<vec4<u32>>;")
+                        .replace("    let hw = P.h * P.w;\n    let o = (tl * 3u * P.h + py) * P.w + px;\n    strong[o] = as0; strong[o + hw] = as1; strong[o + 2u * hw] = as2;\n    light[o] = al0; light[o + hw] = al1; light[o + 2u * hw] = al2;",
+                                 "    let o = (tl * P.h + py) * P.w + px;\n    strong[o] = vec4<u32>(pack2x16float(vec2(as0, as1)), pack2x16float(vec2(as2, al0)), pack2x16float(vec2(al1, al2)), 0u);\n    light[o] = al0;");
+                } else if name == "final_yuv" || name == "final" {
+                    wgsl_src = wgsl_src
+                        .replace("@group(0) @binding(1) var<storage, read> strong: array<f32>;\n@group(0) @binding(2) var<storage, read> light: array<f32>;",
+                                 "@group(0) @binding(1) var<storage, read> strong: array<vec4<u32>>;")
+                        .replace("@group(0) @binding(3)", "@group(0) @binding(2)")
+                        .replace("@group(0) @binding(4)", "@group(0) @binding(3)")
+                        .replace("@group(0) @binding(5)", "@group(0) @binding(4)")
+                        .replace("@group(0) @binding(6)", "@group(0) @binding(5)")
+                        .replace("    let ps = P.h * P.w;\n    let o0 = ((tl * 3u) * P.h + y) * P.w + x;\n    let s0 = strong[o0]; let s1 = strong[o0 + ps]; let s2 = strong[o0 + 2u * ps];\n    let z0 = s0 + mk * (light[o0] - s0);\n    let z1 = s1 + mk * (light[o0 + ps] - s1);\n    let z2 = s2 + mk * (light[o0 + 2u * ps] - s2);",
+                                 "    let qv = strong[pix];\n    let pa = unpack2x16float(qv.x); let pb = unpack2x16float(qv.y); let pc = unpack2x16float(qv.z);\n    let z0 = pa.x + mk * (pb.y - pa.x);\n    let z1 = pa.y + mk * (pc.x - pa.y);\n    let z2 = pb.x + mk * (pc.y - pb.x);")
+                        .replace("    var z: array<f32, 3>;\n    for (var p = 0u; p < 3u; p++) {\n        let o = ((tl * 3u + p) * P.h + y) * P.w + x;\n        z[p] = strong[o] + mk * (light[o] - strong[o]);\n    }",
+                                 "    let qv = strong[pix];\n    let pa = unpack2x16float(qv.x); let pb = unpack2x16float(qv.y); let pc = unpack2x16float(qv.z);\n    let z = array<f32, 3>(pa.x + mk * (pb.y - pa.x), pa.y + mk * (pc.x - pa.y), pb.x + mk * (pc.y - pb.x));");
+                }
+            }
             let desc = wgpu::ShaderModuleDescriptor {
                 label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}")
-                    .replace("@workgroup_size(8, 8, 1)", &format!("@workgroup_size({}, {}, 1)", shape.0, shape.1))
-                    .replace("const WX: u32 = 8u;", &format!("const WX: u32 = {}u;", shape.0))
-                    .replace("const WY: u32 = 8u;", &format!("const WY: u32 = {}u;", shape.1))
-                    .replace("const CUR_TILE: bool = false;", &format!("const CUR_TILE: bool = {cur_tile};"))
-                    .replace("const PLANES_PX: bool = false;", &format!("const PLANES_PX: bool = {planes_px};"))
-                    .replace("const HALF_PX: bool = false;", &format!("const HALF_PX: bool = {half_px};"))
-                    .replace("@group(0) @binding(1) var<storage, read> planes: array<vec4<f32>>;\nfn px_at(i: u32) -> vec4<f32> { return planes[i]; }",
-                             if half_px { "@group(0) @binding(1) var<storage, read> planes: array<vec2<u32>>;\nfn px_at(i: u32) -> vec4<f32> { let q = planes[i]; return vec4(unpack2x16float(q.x), unpack2x16float(q.y)); }" }
-                             else { "@group(0) @binding(1) var<storage, read> planes: array<vec4<f32>>;\nfn px_at(i: u32) -> vec4<f32> { return planes[i]; }" })
-                    .replace("const BN: u32 = 1u;", &format!("const BN: u32 = {blur_n}u;"))
-                    .replace("@group(0) @binding(5) var<storage, read> itab: array<f32>;    // [3][inv_n]\n// Entries j and j + 1 of the inverse table. On Metal lib.rs binds the table as pairs instead\n// (array<vec2<f32>>, entry j's pair at j), so each look-up is one 8-byte read rather than two.\nfn inv_pair(j: u32) -> vec2<f32> { return vec2(itab[j], itab[j + 1u]); }",
-                             if itab2 { "@group(0) @binding(5) var<storage, read> itab: array<vec2<f32>>;   // [3][inv_n] pairs (entry j, entry j + 1)\nfn inv_pair(j: u32) -> vec2<f32> { return itab[j]; }" }
-                             else { "@group(0) @binding(5) var<storage, read> itab: array<f32>;    // [3][inv_n]\nfn inv_pair(j: u32) -> vec2<f32> { return vec2(itab[j], itab[j + 1u]); }" })
-                    // Without the patch, declare no workgroup memory: Metal reserves it even when unused.
-                    .replace("var<workgroup> tile: array<u32, TW * TH>;", if cur_tile { "var<workgroup> tile: array<u32, TW * TH>;" } else { "var<workgroup> tile: array<u32, 1>;" })
-                    // On Metal the search skips its tried-vector list (a dynamically indexed private
-                    // array, slow there) and, with float SADs, the one-pass neighbour sums: search
-                    // 27 % faster on an M1 Pro, identical output (re-scoring a vector can't change
-                    // the best). On Nvidia too since the one-pass neighbour and diagonal sums, which
-                    // score every candidate anyway (council, 2026-12-02): a real 4K chunk's
-                    // full-resolution search 363 -> 277 ms, coarser levels 73 -> 30, same output.
-                    // GIGDENOISE_SEEN=0/1 overrides.
-                    .replace("const NSEEN: u32 = 16u;", if no_seen { "const NSEEN: u32 = 0u;" } else { "const NSEEN: u32 = 16u;" })
-                    .replace("var<private> seen: array<vec2<i32>, 16>;", if no_seen { "var<private> seen: array<vec2<i32>, 1>;" } else { "var<private> seen: array<vec2<i32>, 16>;" })
-                    .replace("const NBR8: bool = true;", if metal && !search_int { "const NBR8: bool = false;" } else { "const NBR8: bool = true;" })
-                    // The 16x16 polish's one-pass diagonals were 4 % slower on an M1 Pro (see search.wgsl)
-                    .replace("const DIAG16: bool = true;", if info.backend == wgpu::Backend::Metal { "const DIAG16: bool = false;" } else { "const DIAG16: bool = true;" })
-                    .replace("const SAD_INT: bool = false;", &format!("const SAD_INT: bool = {search_int};"))
-                    .replace("const SUB_SEARCH: bool = false;", &format!("const SUB_SEARCH: bool = {sub_search};"))
-                    .replace("const VEC_REF: bool = false;", &format!("const VEC_REF: bool = {search_int};"))
-                    .replace("const STRIP: u32 = 0u;", &format!("const STRIP: u32 = {strip}u;"))
-                    .replace("const STRIP_MIN_W: u32 = 0u;", &format!("const STRIP_MIN_W: u32 = {strip_min_w}u;"))
-                    .replace("fn lanes(d: u32) -> u32 { return (d & 0x00FF00FFu) + ((d >> 8u) & 0x00FF00FFu); }",
-                        if dot4 { "fn lanes(d: u32) -> u32 { return dot4U8Packed(d, 0x01010101u); }" } else { "fn lanes(d: u32) -> u32 { return (d & 0x00FF00FFu) + ((d >> 8u) & 0x00FF00FFu); }" })
-                    .replace("fn lane_sum(acc: u32) -> u32 { return (acc & 0xFFFFu) + (acc >> 16u); }",
-                        if dot4 { "fn lane_sum(acc: u32) -> u32 { return acc; }" } else { "fn lane_sum(acc: u32) -> u32 { return (acc & 0xFFFFu) + (acc >> 16u); }" }).into()),
+                source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),
             };
             // GIGDENOISE_SUB="old=>new|||old2=>new2": text substitutions in every shader (measuring only).
             let desc = match std::env::var("GIGDENOISE_SUB") {
@@ -355,7 +388,7 @@ impl Gpu {
         // than two (1080p 260 -> 196 ms per 13 frames); at 3200x1800 and 4K one and two were the same.
         // lab/denoisers.py's _gpu_plan budgets the second frame's buffers by the same rule.
         let batch2_px = if info.backend == wgpu::Backend::Metal { 4_000_000 } else { 0 };
-        Ok(Gpu { max_binding, discrete_mem, budget, wg, host, metal_import, planes_px, half_px, blur_win, blur_n, batch2_px, itab2, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
+        Ok(Gpu { max_binding, discrete_mem, budget, wg, host, metal_import, planes_px, half_px, blur_win, blur_n, batch2_px, itab2, sl_half, bake_di, device, queue, adapter_name: format!("{} ({:?})", info.name, info.backend), pipes })
     }
 
     /// A storage buffer holding `bytes`, at least one word long: a binding can't be empty, which a
@@ -943,13 +976,20 @@ pub fn run(
     let b_ftab = gpu.storage(bytemuck::cast_slice(fwd_tab));
     let b_mat = gpu.storage(bytemuck::cast_slice(mat));
     let b_imat = gpu.storage(bytemuck::cast_slice(imat));
+    let bake_di_now = gpu.bake_di && clog3_io && yuv;
+    let inv_baked: Vec<f32> = if bake_di_now {
+        inv_tab.iter().map(|&v| if v <= 0.02740668 { v / 10.44426855 } else { (v / 0.07329248 - 7.0).exp2() - 0.0075 }).collect()
+    } else { Vec::new() };
+    let itab_src: &[f32] = if bake_di_now { &inv_baked } else { inv_tab };
     let b_itab = gpu.storage(bytemuck::cast_slice(inv_tab));
     // final_yuv's table as pairs (entry j, entry j + 1) where Gpu::itab2; the last entry of each
     // plane pairs with itself (never read: look-ups stop one short of the end).
     let b_itab_out = if gpu.itab2 {
-        let n = inv_tab.len() / 3;
-        let pairs2: Vec<f32> = (0..inv_tab.len()).flat_map(|j| [inv_tab[j], inv_tab[if (j + 1) % n == 0 { j } else { j + 1 }]]).collect();
+        let n = itab_src.len() / 3;
+        let pairs2: Vec<f32> = (0..itab_src.len()).flat_map(|j| [itab_src[j], itab_src[if (j + 1) % n == 0 { j } else { j + 1 }]]).collect();
         gpu.storage(bytemuck::cast_slice(&pairs2))
+    } else if bake_di_now {
+        gpu.storage(bytemuck::cast_slice(itab_src))
     } else { b_itab.clone() };
     let b_pairs = gpu.storage(bytemuck::cast_slice(&pairs));
     let b_lookup = gpu.storage(bytemuck::cast_slice(&lookup));
@@ -1124,8 +1164,8 @@ pub fn run(
             gpu.empty(per * frame_words)
         }
     };
-    let b_strong = gpu.empty(per * 3 * h * w);
-    let b_light = gpu.empty(per * 3 * h * w);
+    let b_strong = gpu.empty(per * (if gpu.sl_half { 4 } else { 3 }) * h * w);
+    let b_light = gpu.empty(per * (if gpu.sl_half { 1 } else { 3 }) * h * w);
     let k1 = gauss_kernel(hp_sigma);
     let k2 = gauss_kernel(energy_sigma);
     let (bk1, bk2) = (gpu.storage(bytemuck::cast_slice(&k1)), gpu.storage(bytemuck::cast_slice(&k2)));
@@ -1247,7 +1287,8 @@ pub fn run(
         let blur = |e: &mut wgpu::CommandEncoder, src: &wgpu::Buffer, stride: u32, kern: &wgpu::Buffer, r: usize, axis: u32,
                     hp: bool, dst: &wgpu::Buffer, sub: Option<&wgpu::Buffer>| {
             let mut q = p;
-            q.radius = r as u32; q.axis = axis; q.pad1 = stride; q.pad2 = 0; q.pad4 = (hp || sub.is_some()) as u32;
+            q.radius = r as u32; q.axis = axis; q.pad1 = stride; q.pad2 = 0;
+            q.pad4 = ((hp || sub.is_some()) as u32) | if gpu.sl_half { 2 } else { 0 };
             if blur4 {
                 let kv = if std::ptr::eq(kern, &bk1) { &bkv1 } else { &bkv2 };
                 gpu.dispatch(e, if axis == 0 { "blur4x" } else { "blur4y" }, &q, &[src, kern, dst, &b_light, kv], ww / 4, if axis == 0 { hh } else { hh.div_ceil(4) }, nf);
@@ -1258,7 +1299,7 @@ pub fn run(
                 gpu.dispatch(e, "blur", &q, &[src, kern, dst, sub.unwrap_or(&nosub)], ww, hh, nf);
             }
         };
-        blur(&mut e, &b_light, 3, &bk1, k1.len() / 2, 0, false, &ta, None);
+        blur(&mut e, &b_light, if gpu.sl_half { 1 } else { 3 }, &bk1, k1.len() / 2, 0, false, &ta, None);
         if gpu.blur_win {
             // (light - blurred)^2 is formed as the first blur's y pass writes it
             blur(&mut e, &ta, 1, &bk1, k1.len() / 2, 1, true, &tb, None);
@@ -1276,8 +1317,15 @@ pub fn run(
         // a copied-out output buffer holds just this batch; an imported one is the whole of `out`
         q.lo0 = if out_import.is_none() { a as u32 } else { 0 };
         if yuv {
+            if bake_di_now { q.pad2 |= 16; }
             // four output pixels a thread (final_yuv.wgsl)
-            gpu.dispatch(&mut e, "final_yuv", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab_out, &b_out], (ow / 4) as u32, oh as u32, nf);
+            if gpu.sl_half {
+                gpu.dispatch(&mut e, "final_yuv", &q, &[&b_strong, &energy, &b_imat, &b_itab_out, &b_out], (ow / 4) as u32, oh as u32, nf);
+            } else {
+                gpu.dispatch(&mut e, "final_yuv", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab_out, &b_out], (ow / 4) as u32, oh as u32, nf);
+            }
+        } else if gpu.sl_half {
+            gpu.dispatch(&mut e, "final", &q, &[&b_strong, &energy, &b_imat, &b_itab, &b_out], ow as u32, oh as u32, nf);
         } else {
             gpu.dispatch(&mut e, "final", &q, &[&b_strong, &b_light, &energy, &b_imat, &b_itab, &b_out], ow as u32, oh as u32, nf);
         }

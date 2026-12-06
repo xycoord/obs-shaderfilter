@@ -68,8 +68,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let px = (tl * P.h + select(id.y * BN, id.y, ax)) * P.w + select(id.x, id.x * BN, ax);
     let o = px;
     let os = select(P.w, 1u, ax);
-    if (P.pad4 == 1u) {
-        let lo = px + tl * 2u * P.h * P.w;
+    if ((P.pad4 & 1u) != 0u) {
+        let lo = px + select(tl * 2u * P.h * P.w, 0u, (P.pad4 & 2u) != 0u);
         { let d = light[lo + 0u * os] - a0; dst[o + 0u * os] = d * d; }
         if (pos + 1 < n) { let d = light[lo + 1u * os] - a1; dst[o + 1u * os] = d * d; }
         if (pos + 2 < n) { let d = light[lo + 2u * os] - a2; dst[o + 2u * os] = d * d; }
