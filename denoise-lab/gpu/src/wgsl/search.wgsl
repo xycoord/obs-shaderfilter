@@ -30,8 +30,10 @@ var<private> tile_y0: i32;
 // instead of a word at a time. Both are set at load time: on an M1 Pro the search is limited by
 // instructions issued rather than by memory, and together they made it 43 % faster there.
 const SAD_INT: bool = false;
+const SUB_SEARCH: bool = false;
 const VEC_REF: bool = false;
 const K16: f32 = 102.0 / 255.0 / 256.0;  // integer SAD of a 16x16 block to brightness units per pixel
+const K16_SUB: f32 = 102.0 / 255.0 / 128.0; // 8-row subsampled 16x16 block
 const K8: f32 = 102.0 / 255.0 / 64.0;
 
 // Per-byte |a - b| of four packed bytes without unpacking them. Bit 7 of the per-byte average of
@@ -95,6 +97,33 @@ fn px(f: u32, x: i32, y: i32) -> f32 {
     return v[u32(cx) & 3u] * 102.0;
 }
 
+fn row16_int(c: vec4<u32>, r: vec4<u32>) -> u32 {
+    return (lanes(absdiff4(c.x, r.x)) + lanes(absdiff4(c.y, r.y)))
+         + (lanes(absdiff4(c.z, r.z)) + lanes(absdiff4(c.w, r.w)));
+}
+
+// Complementary 8 rows of a 16x16 block averaged with the searched 8 rows (`even_s`) so degrain
+// receives the exact 256-pixel SAD for the winning vector.
+fn sad_other8(cur: u32, rf: u32, ox: i32, oy: i32, dx: i32, dy: i32, even_s: f32) -> f32 {
+    let w4 = lum_w4p();
+    let rx = ox + dx;
+    let hl = i32(P.hl);
+    if ((ox & 3) == 0 && min(min(ox, rx), min(oy, oy + dy)) >= -LPAD
+        && max(ox, rx) + 20 <= 4 * i32((P.wl + 3u) / 4u) + LPAD && max(oy, oy + dy) + 16 <= hl + LPAD) {
+        let sh = u32(rx & 3) * 8u;
+        let cstep = select(w4, TW, CUR_TILE);
+        var ci = select(lum_at(cur, (ox + LPAD) / 4 - LPADW, oy), u32(oy - tile_y0) * TW + u32(ox - tile_x0) / 4u, CUR_TILE);
+        var ri = lum_at(rf, (rx + LPAD) / 4 - LPADW, oy + dy);
+        var acc = 0u;
+        for (var j = 0; j < 8; j++) {
+            acc += row16_int(cur_row16(ci), ref_row16(ri, sh));
+            ci += cstep * 2u; ri += w4 * 2u;
+        }
+        return 0.5 * (even_s + f32(lane_sum(acc)) * K16_SUB);
+    }
+    return even_s;
+}
+
 // SAD of the block at (ox, oy) against the reference block moved by (dx, dy), or a value
 // >= best when it can't beat best: abs differences are never negative, so the running sum only
 // grows and a row-end partial already at or past best decides the comparison exactly.
@@ -119,6 +148,18 @@ fn sad(cur: u32, rf: u32, ox: i32, oy: i32, dx: i32, dy: i32, best: f32) -> f32 
         if (b == 16) {
             // Full-resolution blocks: a row is 4 words (5 for the reference), all loaded before
             // any is used so the loads overlap.
+            if (SAD_INT && SUB_SEARCH) {
+                var acc = 0u;
+                let cstep2 = cstep * 2u;
+                let w42 = w4 * 2u;
+                for (var j = 0; j < 8; j++) {
+                    acc += row16_int(cur_row16(ci), ref_row16(ri, sh));
+                    let sf = f32(lane_sum(acc)) * K16_SUB;
+                    if (sf >= best) { return sf; }
+                    ci += cstep2; ri += w42;
+                }
+                return f32(lane_sum(acc)) * K16_SUB;
+            }
             if (SAD_INT) {
                 var acc = 0u;
                 for (var j = 0; j < 16; j++) {
@@ -149,6 +190,18 @@ fn sad(cur: u32, rf: u32, ox: i32, oy: i32, dx: i32, dy: i32, best: f32) -> f32 
         }
         if (b == 8) {
             // Coarser levels' 8x8 blocks: 2 words a row (3 for the reference).
+            if (SAD_INT && SUB_SEARCH) {
+                var acc = 0u;
+                let cstep2 = cstep * 2u;
+                let w42 = w4 * 2u;
+                for (var j = 0; j < 8; j++) {
+                    acc += row16_int(cur_row16(ci), ref_row16(ri, sh));
+                    let sf = f32(lane_sum(acc)) * K16_SUB;
+                    if (sf >= best) { return sf; }
+                    ci += cstep2; ri += w42;
+                }
+                return f32(lane_sum(acc)) * K16_SUB;
+            }
             if (SAD_INT) {
                 var acc = 0u;
                 for (var j = 0; j < 8; j++) {
@@ -253,6 +306,31 @@ fn nbr8(cur: u32, rf: u32, ox: i32, oy: i32, c: vec2<i32>) -> Nbr {
     let s0 = u32((rx - 1) & 3);                       // bytes into the first word for dx = -1
     var ri = lum_at(rf, (rx - 1 + LPAD) / 4 - LPADW, ry - 1);
     let w4 = lum_w4p();
+    if (SAD_INT && SUB_SEARCH && !NBR_DIAG) {
+        let shm = u32(rx & 3) * 8u;
+        var rim = lum_at(rf, (rx + LPAD) / 4 - LPADW, ry - 1);
+        var M_prev = ref_row16(rim, shm);
+        rim += w4 * 2u;
+        ri += w4; // row ry + 0
+        var au = vec4(0u);
+        for (var k = 0; k < 8; k++) {
+            let ck = cur_row(cur, ox, oy, k * 2);
+            au.w += row16_int(ck, M_prev);
+            let w = vec4(lum[ri], lum[ri + 1u], lum[ri + 2u], lum[ri + 3u]);
+            let v = vec2(lum[ri + 4u], lum[ri + 5u]);
+            let L = align4(w, v, s0);
+            let R = align4(w, v, s0 + 2u);
+            au.x += row16_int(ck, R);
+            au.y += row16_int(ck, L);
+            let M_next = ref_row16(rim, shm);
+            au.z += row16_int(ck, M_next);
+            M_prev = M_next;
+            ri += w4 * 2u;
+            rim += w4 * 2u;
+        }
+        let af = vec4<f32>(f32(lane_sum(au.x)), f32(lane_sum(au.y)), f32(lane_sum(au.z)), f32(lane_sum(au.w)));
+        return Nbr(af * K16_SUB, vec4(0.0));
+    }
     var a = vec4(0.0); var b = vec4(0.0);
     var cm = vec4(0u);                                // current row rr - 1
     var c0 = cur_row(cur, ox, oy, 0);                 // current row rr (rr >= 0)
@@ -298,6 +376,30 @@ fn diag4(cur: u32, rf: u32, ox: i32, oy: i32, c: vec2<i32>) -> vec4<f32> {
     let s0 = u32((rx - 1) & 3);
     var ri = lum_at(rf, (rx - 1 + LPAD) / 4 - LPADW, ry - 1);
     let w4 = lum_w4p();
+    if (SAD_INT && SUB_SEARCH) {
+        let w0 = vec4(lum[ri], lum[ri + 1u], lum[ri + 2u], lum[ri + 3u]);
+        let v0 = vec2(lum[ri + 4u], lum[ri + 5u]);
+        var L_prev = align4(w0, v0, s0);
+        var R_prev = align4(w0, v0, s0 + 2u);
+        ri += w4 * 2u;
+        var bu = vec4(0u);
+        for (var k = 0; k < 8; k++) {
+            let ck = cur_row(cur, ox, oy, k * 2);
+            bu.z += row16_int(ck, R_prev);
+            bu.y += row16_int(ck, L_prev);
+            let w = vec4(lum[ri], lum[ri + 1u], lum[ri + 2u], lum[ri + 3u]);
+            let v = vec2(lum[ri + 4u], lum[ri + 5u]);
+            let L_next = align4(w, v, s0);
+            let R_next = align4(w, v, s0 + 2u);
+            bu.x += row16_int(ck, R_next);
+            bu.w += row16_int(ck, L_next);
+            L_prev = L_next;
+            R_prev = R_next;
+            ri += w4 * 2u;
+        }
+        let bf = vec4<f32>(f32(lane_sum(bu.x)), f32(lane_sum(bu.y)), f32(lane_sum(bu.z)), f32(lane_sum(bu.w)));
+        return bf * K16_SUB;
+    }
     var b = vec4(0.0);
     var cm = vec4(0u);
     var c0 = cur_row(cur, ox, oy, 0);
@@ -433,14 +535,20 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
     }
     if (bx >= P.nbxl || by >= P.nbyl || pi >= P.npairs) { return; }
     let ox = i32(bx * 8u) - i32(P.offl);
-    let oy = i32(by * 8u) - i32(P.offl);
+    let oy0 = i32(by * 8u) - i32(P.offl);
+    let p_cur = pairs[pi * 3u];
+    let p_ref = pairs[pi * 3u + 1u];
+    let pair_d = u32(abs(i32(p_ref) - i32(p_cur)));
+    let pair_side = u32(p_ref > p_cur);
+    let row_off = select(0, i32((bx ^ by ^ pair_d ^ pair_side) & 1u), SUB_SEARCH && SAD_INT && P.bsl == 16u);
+    let oy = oy0 + row_off;
     let lim = 128;
     var best = vec2<i32>(0, 0);
     var best_s = sad(cur, rf, ox, oy, 0, 0, 3.0e38);
     _ = was_seen(best);
     if (P.has_coarse == 1u) {
         let cxb = clamp((ox + i32(P.bsl) / 2) / 2 / 8, 0, i32(P.nbxc) - 1);
-        let cyb = clamp((oy + i32(P.bsl) / 2) / 2 / 8, 0, i32(P.nbyc) - 1);
+        let cyb = clamp((oy0 + i32(P.bsl) / 2) / 2 / 8, 0, i32(P.nbyc) - 1);
         let offs = array<vec2<i32>, 5>(vec2(0, 0), vec2(-1, 0), vec2(1, 0), vec2(0, -1), vec2(0, 1));
         for (var k = 0u; k < 5u; k++) {
             let qx = clamp(cxb + offs[k].x, 0, i32(P.nbxc) - 1);
@@ -452,6 +560,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
             if (s < best_s) { best_s = s; best = c; }
         }
     }
+    var max_it = P.range;
     if ((P.pad4 & 1u) == 1u) {
         // Seeded from the pair one frame nearer (already searched, this level): its vector for this
         // block, and that vector scaled to this pair's distance.
@@ -459,14 +568,28 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
         if (pv != 0xffffffffu) {
             let qi = pv * P.nbxl * P.nbyl + by * P.nbxl + bx;
             let v1 = vec2<i32>(vx[qi], vy[qi]);
-            let d = abs(i32(pairs[pi * 3u + 1u]) - i32(pairs[pi * 3u]));
+            let d = i32(pair_d);
             let num = v1 * d;
             let v2 = (num + sign(num) * ((d - 1) / 2)) / (d - 1);   // rounded, half away from 0
-            for (var k = 0u; k < 2u; k++) {
-                let c = clamp(select(v1, v2, k == 1u), vec2(-lim), vec2(lim));
-                if (was_seen(c)) { continue; }
-                let s = sad(cur, rf, ox, oy, c.x, c.y, best_s);
-                if (s < best_s) { best_s = s; best = c; }
+            if (SUB_SEARCH && SAD_INT) {
+                if (d >= 3 && P.bsl == 16u) { max_it = max(1u, P.range / 2u); }
+                let c1 = clamp(v1, vec2(-lim), vec2(lim));
+                if (any(c1 != best) && !was_seen(c1)) {
+                    let s = sad(cur, rf, ox, oy, c1.x, c1.y, best_s);
+                    if (s < best_s) { best_s = s; best = c1; }
+                }
+                let c2 = clamp(v2, vec2(-lim), vec2(lim));
+                if (any(c2 != best) && any(c2 != c1) && !was_seen(c2)) {
+                    let s = sad(cur, rf, ox, oy, c2.x, c2.y, best_s);
+                    if (s < best_s) { best_s = s; best = c2; }
+                }
+            } else {
+                for (var k = 0u; k < 2u; k++) {
+                    let c = clamp(select(v1, v2, k == 1u), vec2(-lim), vec2(lim));
+                    if (was_seen(c)) { continue; }
+                    let s = sad(cur, rf, ox, oy, c.x, c.y, best_s);
+                    if (s < best_s) { best_s = s; best = c; }
+                }
             }
         }
     }
@@ -477,7 +600,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
     // usually the centre, which was seen, but once the seen list is full (search_range >= 5) the
     // centre may not be on it.
     var nb: Nbr; var nb_c = vec2(0, 0); var nb_ok = false;
-    for (var it = 0u; it < P.range; it++) {
+    for (var it = 0u; it < max_it; it++) {
         let centre = best;
         var improved = false;
         nb_ok = NBR8 && nbr_fast(ox, oy, centre);
@@ -496,6 +619,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
     // P.pad4 bit 2 (polish=False, the clip tool's faster presets): no final check of the four
     // diagonal neighbours.
     if ((P.pad4 & 2u) != 0u) {
+        if (SUB_SEARCH && SAD_INT && P.bsl == 16u) { best_s = sad_other8(cur, rf, ox, oy0 + (1 - row_off), best.x, best.y, best_s); }
         let o = pi * P.nbxl * P.nbyl + by * P.nbxl + bx;
         vx[o] = best.x; vy[o] = best.y; sad_out[o] = best_s;
         return;
@@ -515,6 +639,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) wid
         if (nb_ok && all(c == centre + diag[k])) { s = nb.b[k]; } else { s = sad(cur, rf, ox, oy, c.x, c.y, best_s); }
         if (s < best_s) { best_s = s; best = c; }
     }
+    if (SUB_SEARCH && SAD_INT && P.bsl == 16u) { best_s = sad_other8(cur, rf, ox, oy0 + (1 - row_off), best.x, best.y, best_s); }
     let o = pi * P.nbxl * P.nbyl + by * P.nbxl + bx;
     vx[o] = best.x; vy[o] = best.y; sad_out[o] = best_s;
 }

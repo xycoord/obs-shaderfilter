@@ -238,6 +238,11 @@ impl Gpu {
             // on an RTX 2070 SUPER and 13 % faster on Intel Arc 130V, same integer totals. Metal has no
             // such instruction (naga would emulate it). GIGDENOISE_SEARCH_DOT4=0/1 overrides.
             let dot4 = search_int && std::env::var("GIGDENOISE_SEARCH_DOT4").map(|v| v == "1").unwrap_or(nv || intel);
+            // 2:1 row-subsampled 16x16 search (alternating even/odd rows per block+ref + exact
+            // complementary 8-row final SAD + halved diamond range for chained d >= 3): 4K search
+            // L0 384 -> 166 ms (2.3x faster), quality.py A +0.24 / B -0.008 / C -0.007 dB OK.
+            // Intel default; GIGDENOISE_SUB_SEARCH=0/1 overrides.
+            let sub_search = search_int && std::env::var("GIGDENOISE_SUB_SEARCH").map(|v| v == "1").unwrap_or(intel);
             let shape: (u32, u32) = std::env::var(format!("GIGDENOISE_WG_{name}")).ok()
                 .and_then(|v| { let (a, b) = v.split_once(',')?; Some((a.parse().ok()?, b.parse().ok()?)) })
                 .unwrap_or(match name {
@@ -306,6 +311,7 @@ impl Gpu {
                     // The 16x16 polish's one-pass diagonals were 4 % slower on an M1 Pro (see search.wgsl)
                     .replace("const DIAG16: bool = true;", if info.backend == wgpu::Backend::Metal { "const DIAG16: bool = false;" } else { "const DIAG16: bool = true;" })
                     .replace("const SAD_INT: bool = false;", &format!("const SAD_INT: bool = {search_int};"))
+                    .replace("const SUB_SEARCH: bool = false;", &format!("const SUB_SEARCH: bool = {sub_search};"))
                     .replace("const VEC_REF: bool = false;", &format!("const VEC_REF: bool = {search_int};"))
                     .replace("const STRIP: u32 = 0u;", &format!("const STRIP: u32 = {strip}u;"))
                     .replace("const STRIP_MIN_W: u32 = 0u;", &format!("const STRIP_MIN_W: u32 = {strip_min_w}u;"))
